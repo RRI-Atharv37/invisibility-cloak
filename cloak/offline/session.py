@@ -44,6 +44,7 @@ class RawSession:
     plate: Plate
     chroma_model: ChromaModel | None
     prompt: tuple[int, tuple[int, int]] | None  # (frame index, (x, y) in unmirrored pixels)
+    guard: bool  # whether the live person guard was on when recording started
 
     @property
     def video(self) -> Path:
@@ -58,7 +59,7 @@ class RawSessionWriter:
         self._frames = 0
 
     def start(self, directory: Path, plate: Plate, meta: dict[str, Any]) -> None:
-        """`meta` holds "mode", "chroma_model" (JSON form or None) and "camera"."""
+        """`meta` holds "mode", "chroma_model" (JSON form or None), "camera" and "guard"."""
         directory.mkdir(parents=True, exist_ok=True)
         write_image(directory / PLATE_IMAGE, to_u8(plate.image))
         write_image(directory / PLATE_COUNTS, plate.observed)
@@ -123,6 +124,7 @@ def load_session(directory: Path) -> RawSession:
             prompt=None
             if prompt is None
             else (int(prompt["frame"]), (int(prompt["xy"][0]), int(prompt["xy"][1]))),
+            guard=bool(meta.get("guard", True)),  # sessions from before it was recorded used it
         )
     except (OSError, ValueError, KeyError) as error:
         raise SessionError(f"{directory} is not a readable session: {error}") from error

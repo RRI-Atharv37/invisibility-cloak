@@ -28,6 +28,7 @@ FADE_OUT_FRAMES = 8
 SEGMENTER_FRAME_MS = 33  # timestamps only have to increase; real time could repeat a value
 NO_CLOAK_ALPHA = 0.02  # below this a pixel shows the room, not the cloak
 NO_PERSON_PROB = 0.2
+NO_CLOTH_PROB = 0.2  # a pixel at or above this was taken for cloth, even if the guard rejected it
 STILL_LEVELS = 10  # gray levels of change above which a pixel is not trusted for the plate
 PLATE_UPDATE_EVERY_N_FRAMES = 4  # a changed background is 90 % absorbed after about 3 s
 PLATE_PERSON_PROB = 0.5
@@ -194,14 +195,14 @@ class Pipeline:
         if self._frame_count % ALIGN_EVERY_N_FRAMES == 0:
             with self._timer.stage("align"):
                 if cfg.align:
-                    self._align_plate(ctx, alpha)
+                    self._align_plate(ctx, alpha, prob)
                 else:
                     self._camera_lost = False
         with self._timer.stage("photometric"):
             fit_samples = 0
             plate_cap, plate_proc = self._plate.image, self._plate_proc
             if cfg.photometric:
-                fit_samples = self._fit_transform(ctx, alpha)
+                fit_samples = self._fit_transform(ctx, alpha, prob)
                 plate_cap = apply_color_transform(plate_cap, self._transform)
                 plate_proc = apply_color_transform(plate_proc, self._transform)
             else:
@@ -235,7 +236,7 @@ class Pipeline:
         with self._timer.stage("plate_update"):
             if cfg.plate_update and self._frame_count % PLATE_UPDATE_EVERY_N_FRAMES == 0:
                 # The unfaded alpha: a cloak that is still fading in must not enter the plate.
-                self._update_plate(ctx, alpha_cap)
+                self._update_plate(ctx, alpha_cap, prob)
 
         stats = {
             "cloak_fraction": float(alpha.mean()),
@@ -266,9 +267,11 @@ class Pipeline:
             self._unknown = unknown_mask(self._plate.observed)
         return self._unknown
 
-    def _align_plate(self, ctx: FrameContext, alpha_proc: NDArray[np.float32]) -> None:
+    def _align_plate(
+        self, ctx: FrameContext, alpha_proc: NDArray[np.float32], prob: NDArray[np.float32]
+    ) -> None:
         assert self._plate is not None
-        background = visible_background(alpha_proc, ctx.person, self._plate.observed)
+        background = visible_background(alpha_proc, ctx.person, self._plate.observed, prob)
         result = self._aligner.check(
             np.asarray(cv2.cvtColor(self.plate_proc, cv2.COLOR_BGR2GRAY), dtype=np.uint8),
             np.asarray(cv2.cvtColor(ctx.proc_bgr, cv2.COLOR_BGR2GRAY), dtype=np.uint8),
@@ -279,23 +282,27 @@ class Pipeline:
             log.debug("plate re-aligned, shift %.1f px", result.shift_px)
             self._replace_plate(warp_plate(self._plate, result.homography_cap))
 
-    def _fit_transform(self, ctx: FrameContext, alpha_proc: NDArray[np.float32]) -> int:
+    def _fit_transform(
+        self, ctx: FrameContext, alpha_proc: NDArray[np.float32], prob: NDArray[np.float32]
+    ) -> int:
         """Update the plate-to-frame colour transform; returns how many pixels it could use."""
         assert self._plate is not None
         assert self._plate_proc is not None
-        visible = visible_background(alpha_proc, ctx.person, self._plate.observed)
+        visible = visible_background(alpha_proc, ctx.person, self._plate.observed, prob)
         self._transform, samples = fit_to_visible(
             self._plate_proc, ctx.proc_bgr, visible, self._transform
         )
         return samples
 
-    def _update_plate(self, ctx: FrameContext, alpha_cap: NDArray[np.float32]) -> None:
+    def _update_plate(
+        self, ctx: FrameContext, alpha_cap: NDArray[np.float32], prob: NDArray[np.float32]
+    ) -> None:
         assert self._plate is not None
         motion = self._temporal.motion
         # Without a person map, someone standing still would be absorbed into the background.
         if motion is None or ctx.person is None:
             return
-        quiet = (ctx.person < NO_PERSON_PROB) & (motion < STILL_LEVELS)
+        quiet = (ctx.person < NO_PERSON_PROB) & (motion < STILL_LEVELS) & (prob < NO_CLOTH_PROB)
         height, width = alpha_cap.shape
         quiet_cap = cv2.resize(
             quiet.view(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST
@@ -309,9 +316,14 @@ def visible_background(
     alpha_proc: NDArray[np.float32],
     person: NDArray[np.float32] | None,
     plate_observed_cap: NDArray[np.uint8],
+    cloth_prob: NDArray[np.float32],
 ) -> NDArray[np.bool_]:
-    """Processing-size pixels where the frame shows background that the plate has seen."""
-    visible = alpha_proc < NO_CLOAK_ALPHA
+    """Processing-size pixels where the frame shows background that the plate has seen.
+
+    `cloth_prob` is the mask source's output before the person guard: a cloth the guard
+    rejected has alpha 0 but is still cloth, so it must not count as background.
+    """
+    visible = (alpha_proc < NO_CLOAK_ALPHA) & (cloth_prob < NO_CLOTH_PROB)
     if person is not None:
         visible &= person < NO_PERSON_PROB
     visible &= downscale(plate_observed_cap, PROC_SIZE) > 0

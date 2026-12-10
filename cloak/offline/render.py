@@ -40,7 +40,7 @@ from cloak.mask.refine import refine_alpha
 from cloak.mask.temporal import TemporalFilter
 from cloak.masksource import FrameContext
 from cloak.offline.inpaint import InpaintMethod, inpaint_plate
-from cloak.offline.propainter_bridge import find_propainter, run_propainter
+from cloak.offline.propainter_bridge import ProPainterError, find_propainter, run_propainter
 from cloak.offline.session import RawSession, load_session, read_frames
 from cloak.person.segmenter import PersonModelError, PersonSegmenter
 from cloak.pipeline import unknown_mask, visible_background
@@ -206,7 +206,10 @@ def _compute_masks(
         person = person_map(frame)
         if person is not None:
             person = upscale(person, CAP_SIZE)
-        mask = clean_mask(source.probability(ctx), person, CAP_CLEANUP)
+        prob = source.probability(ctx)
+        # Before the guard: a cloth it rejects still must not count as background in _compose.
+        write_image(work.mask("cloth", index), to_u8(prob * 255))
+        mask = clean_mask(prob, person if session.guard else None, CAP_CLEANUP)
         write_image(work.mask("prob", index), mask * 255)
 
 
@@ -278,9 +281,13 @@ def _propainter_fills(work: _Workspace, count: int, propainter_root: Path) -> Pa
     for index in range(count):
         alpha = _read_alpha(work.mask("alpha", index))
         write_image(work.mask("holes", index), (alpha > HOLE_ALPHA).view(np.uint8) * 255)
-    return run_propainter(
+    fills = run_propainter(
         work.folder("frames"), work.folder("holes"), work.folder("propainter"), propainter_root
     )
+    written = sum(1 for _ in fills.glob("*.png"))
+    if written < count:
+        raise ProPainterError(f"ProPainter wrote {written} frames for a clip of {count}")
+    return fills
 
 
 def _compose(
@@ -303,6 +310,8 @@ def _compose(
     model = session.chroma_model
     spill = None if model is None else hue_direction(model)
     fill_frames = [] if fills is None else sorted(fills.glob("*.png"), key=lambda p: int(p.stem))
+    # A tracker has no guard, so its mask is already the whole cloth.
+    cloth_stage = "prob" if session.mode == "anycloth" else "cloth"
     width, height = CAP_SIZE
     size = (width * 2, height) if opts.side_by_side else CAP_SIZE
     transform = IDENTITY
@@ -310,8 +319,9 @@ def _compose(
         for index, (frame, stamp) in enumerate(read_frames(session.video)):
             alpha = _read_alpha(work.mask("alpha", index))
             if fills is None:
+                cloth = downscale(_read_alpha(work.mask(cloth_stage, index)), PROC_SIZE)
                 visible = visible_background(
-                    downscale(alpha, PROC_SIZE), person_map(frame), plate.observed
+                    downscale(alpha, PROC_SIZE), person_map(frame), plate.observed, cloth
                 )
                 frame_proc = downscale(frame, PROC_SIZE)
                 # Live, the fit eases in over the first frames; here it can start settled.

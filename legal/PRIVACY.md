@@ -36,7 +36,7 @@ Because we do not collect or store personal data, we hold nothing about you to a
 
 ## The desktop (Python) app
 
-The downloadable Python app also processes the camera only on your computer. It writes files only when you press a save or record key, into a `recordings` folder on your own disk.
+The downloadable Python app also processes the camera only on your computer. It writes files only when you press a save or record key, into a `recordings` folder on your own disk. The one exception is a cache folder, `~/.cache/invisibility-cloak/`, where the app keeps the fitted colour of your cloth (a few numbers, no image) in `last_model.json` after each calibration, so that the `L` key can load it again, and the segmentation and tracking models it downloads. Delete the folder to remove them.
 
 ## Changes
 

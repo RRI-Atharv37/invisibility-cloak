@@ -53,6 +53,8 @@ def draw_hud(
         ]
     if "gpu_mb" in stats:
         lines.append(f"GPU memory  {stats['gpu_mb']:.1f} MB")
+    if "dropped" in stats:
+        lines.append(f"recording dropped  {stats['dropped']:.0f} frames")
     _draw_panel(img, lines, HUD_SCALE, MARGIN_PX, MARGIN_PX)
 
 

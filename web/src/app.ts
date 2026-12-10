@@ -1,7 +1,7 @@
 // The demo's state machine: landing, camera, background, colour advice, calibration, live.
 
 import { openCamera, type CameraFailure } from "./camera";
-import { modelBackgroundLeak, rankClothColors } from "./color/advisor";
+import { type ColorAdvice, modelBackgroundLeak, rankClothColors } from "./color/advisor";
 import { CalibrationSession } from "./color/calibrate";
 import { CAP, PROC } from "./frame";
 import { createGl, type GlEnv } from "./gl/context";
@@ -48,6 +48,7 @@ interface CameraSession {
   plate: PlateImage | null;
   stage: Stage;
   recording: { recorder: Recorder; startedMs: number; shownSeconds: number } | null;
+  presentedFrames: number | null; // the camera's frame counter at the last callback
 }
 
 export function startApp(root: HTMLElement): void {
@@ -92,7 +93,8 @@ export function startApp(root: HTMLElement): void {
   };
 
   const tiers = createTierController((tier) => {
-    if (tier === "T0" && options.guard) {
+    // Without a segmenter the guard is not running, so there is nothing to give up.
+    if (tier === "T0" && options.guard && guardUnavailable === null) {
       options.guard = false;
       toast("Person guard turned off to keep up — you can turn it back on");
       refreshToolbar();
@@ -199,8 +201,24 @@ export function startApp(root: HTMLElement): void {
       return;
     }
     if (!env) return;
+    // The new pipeline starts at full size with the saved guard setting; the tier state of the
+    // last session would never step it down again.
+    tiers.reset();
+    options.guard = settings.guard;
+    let pipeline: Pipeline;
+    try {
+      pipeline = createPipeline(env, perf);
+    } catch (error) {
+      // A shader or render target the GPU refuses; the camera is not needed any more.
+      if (!(error instanceof Error)) throw error;
+      warnInDebug(error);
+      result.stream.getTracks().forEach((track) => {
+        track.stop();
+      });
+      show(cameraError("other", () => void startCamera()));
+      return;
+    }
     canvas.hidden = false;
-    const pipeline = createPipeline(env, perf);
     const session: CameraSession = {
       video: result.video,
       stream: result.stream,
@@ -210,6 +228,7 @@ export function startApp(root: HTMLElement): void {
       plate: null,
       stage: { name: "preview" },
       recording: null,
+      presentedFrames: null,
     };
     camera = session;
     guardUnavailable = "The person model is still loading";
@@ -263,13 +282,29 @@ export function startApp(root: HTMLElement): void {
     }
     const capturing = progressPrompt("Capturing the background…");
     show(capturing.node);
-    const plate = await capturePlate(session.video, PLATE_FRAMES, PLATE_INTERVAL_MS, (p) => {
-      capturing.update(p);
-    });
-    if (mine !== flow) return;
-    session.plate = plate;
-    session.pipeline.setPlate(plate);
+    try {
+      const plate = await capturePlate(session.video, PLATE_FRAMES, PLATE_INTERVAL_MS, (p) => {
+        capturing.update(p);
+      });
+      if (mine !== flow) return;
+      session.plate = plate;
+      session.pipeline.setPlate(plate);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      failSetup(mine, error);
+      return;
+    }
     await adviseColour(session);
+  }
+
+  /** A setup step failed: offer a fresh start, unless the user has already moved on. */
+  function failSetup(step: number, error: Error): void {
+    warnInDebug(error);
+    if (step === flow) endCamera("other");
+  }
+
+  function warnInDebug(error: Error): void {
+    if (debugMode) console.warn(error);
   }
 
   /** Where the plate shows a person, if the segmenter is there to say. */
@@ -288,9 +323,16 @@ export function startApp(root: HTMLElement): void {
   async function adviseColour(session: CameraSession): Promise<void> {
     const mine = beginSetup(session);
     show(waiting("Looking at your background…"));
-    await session.segmenter;
-    if (mine !== flow || !session.plate) return;
-    const advice = rankClothColors(session.plate, personInPlate(session));
+    let advice: ColorAdvice[];
+    try {
+      await session.segmenter;
+      if (mine !== flow || !session.plate) return;
+      advice = rankClothColors(session.plate, personInPlate(session));
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      failSetup(mine, error);
+      return;
+    }
     show(
       advisorCard(advice, () => {
         calibrate(session);
@@ -325,9 +367,25 @@ export function startApp(root: HTMLElement): void {
   }
 
   function schedule(session: CameraSession): void {
-    const next = (now: number) => {
+    const next = (now: number, metadata?: VideoFrameCallbackMetadata) => {
       if (camera !== session) return;
-      renderFrame(session, now);
+      // The counter rises by more than 1 only when the page was too slow to take every frame.
+      let skipped: boolean | null = null;
+      if (metadata) {
+        skipped =
+          session.presentedFrames !== null && metadata.presentedFrames - session.presentedFrames > 1;
+        session.presentedFrames = metadata.presentedFrames;
+      }
+      try {
+        renderFrame(session, now, skipped);
+      } catch (error) {
+        // The one place a frame can fail (the segmenter, a pass, a resize of the targets).
+        // Scheduling the next frame would repeat the failure or freeze on the last picture.
+        if (!(error instanceof Error)) throw error;
+        warnInDebug(error);
+        endCamera("other");
+        return;
+      }
       schedule(session);
     };
     // Fires once per camera frame; the animation frame fallback may repeat one.
@@ -338,7 +396,7 @@ export function startApp(root: HTMLElement): void {
     }
   }
 
-  function renderFrame(session: CameraSession, now: number): void {
+  function renderFrame(session: CameraSession, now: number, skipped: boolean | null): void {
     const { stage, video, pipeline, recording } = session;
     perf.frame(now);
     if (stage.name !== "live") {
@@ -351,7 +409,7 @@ export function startApp(root: HTMLElement): void {
       return;
     }
     pipeline.render(video, now, options);
-    tiers.frame(now);
+    tiers.frame(now, skipped);
     if (stillRequested) {
       stillRequested = false;
       saveStill(canvas).catch((error: unknown) => {
@@ -406,6 +464,8 @@ export function startApp(root: HTMLElement): void {
 
   canvas.addEventListener("webglcontextlost", () => {
     flow++;
+    // Saves what was recorded so far; the recorder does not need the lost context.
+    if (camera) void stopRecording(camera);
     camera?.stream.getTracks().forEach((track) => {
       track.stop();
     });

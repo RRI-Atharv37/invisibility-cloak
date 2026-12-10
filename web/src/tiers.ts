@@ -9,8 +9,12 @@ const SLOW_FOR_MS = 2000;
 const NEXT: Record<Tier, Tier | null> = { T1: "T0", T0: "T0-low", "T0-low": null };
 
 export interface TierController {
-  /** Call once per processed frame. */
-  frame(now: number): void;
+  /**
+   * Call once per processed frame. `skipped` says whether camera frames arrived that the page
+   * did not render (true), or every one was rendered so that a long interval is the camera's
+   * doing (false); null when the browser cannot tell.
+   */
+  frame(now: number, skipped: boolean | null): void;
   /** Back to the top tier with a clean timing history. */
   reset(): void;
 }
@@ -28,8 +32,9 @@ export function createTierController(onChange: (tier: Tier) => void): TierContro
   };
 
   return {
-    frame(now) {
-      if (last !== null) intervals.push(now - last);
+    frame(now, skipped) {
+      // A dim room makes webcams deliver 15 fps; that is no reason to lower the quality.
+      if (last !== null) intervals.push(skipped === false ? 0 : now - last);
       last = now;
       if (intervals.length > WINDOW_FRAMES) intervals.shift();
       if (intervals.length < WINDOW_FRAMES) return;

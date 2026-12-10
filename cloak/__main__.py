@@ -62,6 +62,10 @@ def _render(args: argparse.Namespace) -> int:
     except (SessionError, RenderError, ProPainterError, OSError) as error:
         log.error("%s", error)
         return 1
+    except RuntimeError as error:
+        # torch raises its CUDA out-of-memory error as a RuntimeError subclass.
+        log.error("the render stopped: %s", error)
+        return 1
     print(output)
     return 0
 

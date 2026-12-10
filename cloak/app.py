@@ -96,6 +96,8 @@ PROGRESSIVE_PROMPT = "Move slowly around the room. Space to finish early (needs 
 CAMERA_MOVED_MESSAGE = "Camera moved — press P to recapture the background"
 LOADING_PROMPT = ["Loading model..."]
 LOAD_FAILED_MESSAGE = "Could not load the model - see the console"
+SAVE_FAILED_MESSAGE = "Could not save the cloth colour - L will not work next time"
+TRACKER_FAILED_MESSAGE = "GPU error - any-cloth stopped"
 CLICK_PROMPT = ["Click the cloak", "M: change mode"]
 CLOAK_LOST_MESSAGE = "Cloak lost — click it again"
 NEEDS_CALIBRATION_MESSAGE = "Colour assist needs a calibrated cloth: M, then 1"
@@ -337,7 +339,10 @@ def _await_click(ctx: AppContext, key: int) -> AppState:
     if key in (ord("p"), ord("P")):
         return _start_plate_choice(ctx)
     if ctx.click is not None:
-        _prompt_tracker(ctx, ctx.click)
+        try:
+            _prompt_tracker(ctx, ctx.click)
+        except RuntimeError as error:
+            return _tracker_failed(ctx, error)
         ctx.show_toast(TRACKING_HINT)
         return AppState.LIVE
     draw_prompt(ctx.view, CLICK_PROMPT)
@@ -356,7 +361,7 @@ def _advisor(ctx: AppContext, key: int) -> AppState:
     if saved and key in (ord("l"), ord("L")):
         try:
             model = load_model(MODEL_PATH)
-        except (ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError) as error:
             log.warning("could not read %s: %s", MODEL_PATH, error)
             ctx.show_toast("The saved cloth could not be read - calibrate again")
         else:
@@ -390,11 +395,19 @@ def _calibrating(ctx: AppContext, key: int) -> AppState:
 
     means = ", ".join(f"({a:.1f}, {b:.1f})" for a, b in model.means)
     log.info("fitted K=%d, a*b* means: %s", len(model.means), means)
-    save_model(model, MODEL_PATH)
+    try:
+        save_model(model, MODEL_PATH)
+    except OSError as error:
+        log.warning("could not save %s: %s", MODEL_PATH, error)
+        saved = False
+    else:
+        saved = True
     leak = model_background_leak(model, ctx.pipeline.plate_proc, ctx.pipeline.plate_person_free())
     log.debug("background leak: %.4f", leak)
     if leak > LEAK_WARNING_FRACTION:
         ctx.show_toast("This colour also appears in your background — expect leaks")
+    elif not saved:
+        ctx.show_toast(SAVE_FAILED_MESSAGE)
     else:
         ctx.show_toast(LIVE_HINT)
     return _start_live(ctx, model)
@@ -410,12 +423,20 @@ def _live(ctx: AppContext, key: int) -> AppState:
     if key in (ord("d"), ord("D")):
         ctx.debug = not ctx.debug
     if ctx.tracking:
-        _tracking_input(ctx, key)
+        try:
+            _tracking_input(ctx, key)
+        except RuntimeError as error:
+            return _tracker_failed(ctx, error)
     else:
         _colour_input(ctx, key)
     if key in STAGE_KEYS:
         _toggle_stage(ctx, STAGE_KEYS[key])
-    result = ctx.pipeline.process(ctx.frame)
+    try:
+        result = ctx.pipeline.process(ctx.frame)
+    except RuntimeError as error:
+        if not ctx.tracking:
+            raise
+        return _tracker_failed(ctx, error)
     ctx.stats = result.stats
     clean = _mirrored(result.output_bgr)
     if key in (ord("s"), ord("S")):
@@ -434,6 +455,11 @@ def _live(ctx: AppContext, key: int) -> AppState:
             _stop_raw_session(ctx)
     if ctx.raw is not None:
         _push_raw_frame(ctx, ctx.raw, result)
+    dropped = (0 if ctx.recorder is None else ctx.recorder.dropped) + (
+        0 if ctx.raw is None else ctx.raw.dropped
+    )
+    if dropped > 0:
+        ctx.stats["dropped"] = float(dropped)
     lost = result.stats["camera_lost"] > 0
     if lost and not ctx.camera_lost:
         ctx.show_toast(CAMERA_MOVED_MESSAGE)
@@ -460,6 +486,16 @@ def _leave_live(ctx: AppContext, enter: Callable[[AppContext], AppState]) -> App
     # After the transition, which clears the toast.
     _stop_recording(ctx)
     _stop_raw_session(ctx)
+    return state
+
+
+def _tracker_failed(ctx: AppContext, error: RuntimeError) -> AppState:
+    """The tracker ran out of GPU memory (torch.OutOfMemoryError is a RuntimeError) or similar."""
+    log.warning("the tracker failed: %s", error)
+    if ctx.tracker is not None:
+        ctx.tracker.reset()
+    state = _leave_live(ctx, _start_mode_select)
+    ctx.show_toast(TRACKER_FAILED_MESSAGE)
     return state
 
 
@@ -566,6 +602,7 @@ def _start_raw_session(ctx: AppContext) -> None:
         "mode": "anycloth" if ctx.tracking else "classic",
         "chroma_model": None if ctx.model is None else model_to_json(ctx.model),
         "camera": asdict(ctx.status),
+        "guard": ctx.pipeline.config.guard,
     }
     try:
         raw.start(directory, ctx.pipeline.plate_snapshot(), meta)
