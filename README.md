@@ -21,6 +21,7 @@ instead.
 | `B` | switch between the calibrated model and a fixed HSV threshold |
 | `K` | in HSV mode, change the preset (green, blue, red, yellow) |
 | `[` `]` | narrow or widen the colour tolerance |
+| `1` `2` `3` `4` | toggle mask cleanup, temporal smoothing, edge refinement, despill |
 | `R` | pick and calibrate a new cloth |
 | `P` | recapture the background |
 | `H` | toggle the timing overlay |

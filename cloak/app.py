@@ -13,7 +13,13 @@ from numpy.typing import NDArray
 from cloak.camera import Camera, CameraOpenError, CameraStatus, Frame
 from cloak.color.advisor import ColorAdvice, model_background_leak, rank_cloth_colors
 from cloak.color.calibration import CALIBRATION_BOX, CalibrationError, CalibrationSession, Rect
-from cloak.color.chroma_model import ChromaMaskSource, ChromaModel, load_model, save_model
+from cloak.color.chroma_model import (
+    MIN_CHROMA,
+    ChromaMaskSource,
+    ChromaModel,
+    load_model,
+    save_model,
+)
 from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
 from cloak.imaging import CAP_SIZE, PROC_SIZE
 from cloak.pipeline import Pipeline
@@ -42,7 +48,8 @@ MODEL_PATH = Path.home() / ".cache" / "invisibility-cloak" / "last_model.json"
 K_SCALE_STEP = 0.25
 K_SCALE_RANGE = (1.0, 4.0)
 LEAK_WARNING_FRACTION = 0.005
-LIVE_HINT = "B: compare with HSV   [ ]: tolerance   R: new cloth   P: background"
+LIVE_HINT = "1-4: stages   B: HSV   [ ]: tolerance   R: new cloth   P: background"
+STAGE_KEYS = {ord("1"): "cleanup", ord("2"): "temporal", ord("3"): "refine", ord("4"): "despill"}
 ADVISOR_PROMPT = "Pick a cloth in a 'good' colour. Space: calibrate"
 CALIBRATION_PROMPT = "Hold the cloth so it fills the box"
 SETUP_PROMPT = ["Camera ready. Space: capture the background", "H: HUD   Q: quit"]
@@ -244,6 +251,11 @@ def _live(ctx: AppContext, key: int) -> AppState:
         ctx.model = replace(ctx.model, k_scale=k_scale)
         _apply_mask_source(ctx)
         ctx.show_toast(f"Colour tolerance: {k_scale:.2f}")
+    if key in STAGE_KEYS:
+        stage = STAGE_KEYS[key]
+        enabled = not getattr(ctx.pipeline.config, stage)
+        ctx.pipeline.set_config(replace(ctx.pipeline.config, **{stage: enabled}))
+        ctx.show_toast(f"{stage.capitalize()}: {'on' if enabled else 'off'}")
     ctx.view = _mirrored(ctx.pipeline.process(ctx.frame).output_bgr)
     return AppState.LIVE
 
@@ -280,6 +292,7 @@ def _start_calibration(ctx: AppContext) -> AppState:
 def _start_live(ctx: AppContext, model: ChromaModel) -> AppState:
     ctx.model = model
     ctx.baseline = False
+    ctx.pipeline.reset()
     _apply_mask_source(ctx)
     return AppState.LIVE
 
@@ -288,6 +301,15 @@ def _apply_mask_source(ctx: AppContext) -> None:
     assert ctx.model is not None
     source = HsvMaskSource(ctx.preset) if ctx.baseline else ChromaMaskSource(ctx.model)
     ctx.pipeline.set_mask_source(source)
+    # The baseline has no fitted hue, so it runs without despill.
+    ctx.pipeline.set_despill_direction(None if ctx.baseline else _hue_direction(ctx.model))
+
+
+def _hue_direction(model: ChromaModel) -> NDArray[np.float64] | None:
+    """Unit a*b* vector toward the cloth's dominant colour; None for a colourless cloth."""
+    mean: NDArray[np.float64] = model.means[int(np.argmax(model.weights))]
+    chroma = float(np.hypot(mean[0], mean[1]))
+    return mean / chroma if chroma >= MIN_CHROMA else None
 
 
 def _on_display(rect: Rect) -> Rect:
