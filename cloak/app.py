@@ -1,21 +1,64 @@
 import argparse
+import enum
 import logging
 import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from cloak.camera import CAP_H, CAP_W, Camera, CameraOpenError, CameraStatus
+from cloak.camera import Camera, CameraOpenError, CameraStatus, Frame
+from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
+from cloak.imaging import CAP_SIZE
+from cloak.pipeline import Pipeline
+from cloak.plate.median import MedianPlateBuilder
 from cloak.timing import StageTimer
-from cloak.ui.overlay import TOAST_DURATION_S, draw_hud, draw_prompt, draw_toast
+from cloak.ui.overlay import (
+    TOAST_DURATION_S,
+    draw_countdown,
+    draw_hud,
+    draw_progress,
+    draw_prompt,
+    draw_toast,
+)
 
 log = logging.getLogger(__name__)
 
 WINDOW = "Invisibility Cloak"
 KEY_ESC = 27
-SETUP_PROMPT = ["Camera ready. Space: continue (next sprint)", "H: HUD   Q: quit"]
+KEY_SPACE = 32
+NO_KEY = -1
+COUNTDOWN_S = 3.0
+DEFAULT_PRESET = "green"
+SETUP_PROMPT = ["Camera ready. Space: capture the background", "H: HUD   Q: quit"]
 WAITING_PROMPT = ["Waiting for the camera. Is another app using it?", "Q: quit"]
+
+
+class AppState(enum.Enum):
+    CAMERA_SETUP = enum.auto()
+    PLATE_STEP_OUT = enum.auto()
+    LIVE = enum.auto()
+
+
+@dataclass(slots=True)
+class AppContext:
+    status: CameraStatus
+    timer: StageTimer
+    pipeline: Pipeline
+    frame: Frame
+    view: NDArray[np.uint8]  # mirrored image the current state draws on
+    preset: str = DEFAULT_PRESET
+    builder: MedianPlateBuilder = field(default_factory=MedianPlateBuilder)
+    started: float = field(default_factory=time.perf_counter)
+    countdown_started: float = 0.0
+    toast: str = ""
+    toast_started: float = 0.0
+
+    def show_toast(self, text: str) -> None:
+        self.toast = text
+        self.toast_started = time.perf_counter()
 
 
 def run_live(args: argparse.Namespace) -> int:
@@ -23,7 +66,7 @@ def run_live(args: argparse.Namespace) -> int:
     try:
         status = camera.open(args.camera)
         log.debug("camera status: %s", status)
-        _show_camera(camera, status)
+        _run_window(camera, status)
     except CameraOpenError as error:
         log.error("%s", error)
         return 2
@@ -33,39 +76,109 @@ def run_live(args: argparse.Namespace) -> int:
     return 0
 
 
-def _show_camera(camera: Camera, status: CameraStatus) -> None:
+def _run_window(camera: Camera, status: CameraStatus) -> None:
+    width, height = CAP_SIZE
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, CAP_W, CAP_H)
+    cv2.resizeWindow(WINDOW, width, height)
     # A camera held by another app can open yet never deliver a frame; the window still needs
     # content so that it explains itself and can be closed.
-    waiting = np.zeros((CAP_H, CAP_W, 3), dtype=np.uint8)
+    waiting = np.zeros((height, width, 3), dtype=np.uint8)
     draw_prompt(waiting, WAITING_PROMPT)
     cv2.imshow(WINDOW, waiting)
     timer = StageTimer()
+    pipeline = Pipeline(timer)
+    pipeline.set_mask_source(HsvMaskSource(DEFAULT_PRESET))
+    ctx: AppContext | None = None
+    state = AppState.CAMERA_SETUP
     show_hud = True
-    started = time.perf_counter()
+    pending_key = NO_KEY
 
     while True:
         with timer.stage("capture"):
             frame = camera.read_latest()
         if frame is not None:
+            if ctx is None:
+                ctx = AppContext(status, timer, pipeline, frame, frame.image)
+            ctx.frame = frame
+            state = STATE_HANDLERS[state](ctx, pending_key)
+            pending_key = NO_KEY
             with timer.stage("display"):
-                # Processing stays in camera coordinates; only the preview is mirrored.
-                view: NDArray[np.uint8] = np.asarray(cv2.flip(frame.image, 1), dtype=np.uint8)
                 if show_hud:
-                    draw_hud(view, timer, status)
-                draw_prompt(view, SETUP_PROMPT)
-                _draw_startup_notes(view, status.notes, time.perf_counter() - started)
-                cv2.imshow(WINDOW, view)
+                    draw_hud(ctx.view, timer, status)
+                if ctx.toast:
+                    draw_toast(ctx.view, ctx.toast, time.perf_counter() - ctx.toast_started)
+                cv2.imshow(WINDOW, ctx.view)
             timer.frame_done()
 
-        key = cv2.waitKey(1) & 0xFF
+        key = cv2.waitKey(1)
+        if key != NO_KEY:
+            key &= 0xFF
         if key in (ord("q"), ord("Q"), KEY_ESC):
             return
         if key in (ord("h"), ord("H")):
             show_hud = not show_hud
+        elif key != NO_KEY:
+            # Held until a frame arrives, so a press between frames is not lost.
+            pending_key = key
         if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
             return
+
+
+def _camera_setup(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    draw_prompt(ctx.view, SETUP_PROMPT)
+    _draw_startup_notes(ctx.view, ctx.status.notes, time.perf_counter() - ctx.started)
+    if key == KEY_SPACE:
+        return _start_plate_capture(ctx)
+    return AppState.CAMERA_SETUP
+
+
+def _plate_step_out(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    remaining = COUNTDOWN_S - (time.perf_counter() - ctx.countdown_started)
+    if remaining > 0:
+        draw_countdown(ctx.view, "Step out of frame", int(np.ceil(remaining)))
+        return AppState.PLATE_STEP_OUT
+
+    ctx.builder.add(ctx.frame.image)
+    draw_progress(ctx.view, "Capturing background", ctx.builder.progress)
+    if not ctx.builder.done:
+        return AppState.PLATE_STEP_OUT
+    ctx.pipeline.set_plate(ctx.builder.build())
+    ctx.show_toast(f"Cloak colour: {ctx.preset}   K: change   P: recapture background")
+    return AppState.LIVE
+
+
+def _live(ctx: AppContext, key: int) -> AppState:
+    if key in (ord("p"), ord("P")):
+        ctx.view = _mirrored(ctx.frame.image)
+        return _start_plate_capture(ctx)
+    if key in (ord("k"), ord("K")):
+        names = list(HSV_PRESETS)
+        ctx.preset = names[(names.index(ctx.preset) + 1) % len(names)]
+        ctx.pipeline.set_mask_source(HsvMaskSource(ctx.preset))
+        ctx.show_toast(f"Cloak colour: {ctx.preset}")
+    ctx.view = _mirrored(ctx.pipeline.process(ctx.frame).output_bgr)
+    return AppState.LIVE
+
+
+STATE_HANDLERS: dict[AppState, Callable[[AppContext, int], AppState]] = {
+    AppState.CAMERA_SETUP: _camera_setup,
+    AppState.PLATE_STEP_OUT: _plate_step_out,
+    AppState.LIVE: _live,
+}
+
+
+def _start_plate_capture(ctx: AppContext) -> AppState:
+    ctx.builder = MedianPlateBuilder()
+    ctx.countdown_started = time.perf_counter()
+    ctx.toast = ""
+    return AppState.PLATE_STEP_OUT
+
+
+def _mirrored(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    # Processing stays in camera coordinates; only the preview is mirrored.
+    return np.asarray(cv2.flip(image, 1), dtype=np.uint8)
 
 
 def _draw_startup_notes(img: NDArray[np.uint8], notes: list[str], elapsed_s: float) -> None:

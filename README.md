@@ -11,6 +11,10 @@ uv sync
 uv run cloak
 ```
 
+Press Space, step out of the frame while the background is captured, then come back holding a
+coloured cloth. `K` changes the cloth colour (green, blue, red, yellow), `P` recaptures the
+background, `H` toggles the timing overlay, `Q` quits.
+
 `uv run cloak calibrate-camera` prints which camera settings your driver accepts.
 
 ## License

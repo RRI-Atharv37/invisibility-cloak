@@ -14,6 +14,10 @@ HUD_SCALE = 0.5
 PROMPT_SCALE = 0.7
 TOAST_SCALE = 0.6
 TOAST_DURATION_S = 3.0
+COUNTDOWN_SCALE = 6.0
+COUNTDOWN_THICKNESS = 10
+PROGRESS_WIDTH_FRACTION = 0.6
+PROGRESS_HEIGHT_PX = 14
 
 
 def draw_hud(img: NDArray[np.uint8], timer: StageTimer, status: CameraStatus) -> None:
@@ -42,6 +46,29 @@ def draw_toast(img: NDArray[np.uint8], text: str, age_s: float) -> None:
     faded = img.copy()
     _draw_panel(faded, [text], TOAST_SCALE, (img.shape[1] - width) // 2, MARGIN_PX)
     cv2.addWeighted(faded, opacity, img, 1 - opacity, 0, dst=img)
+
+
+def draw_countdown(img: NDArray[np.uint8], label: str, seconds: int) -> None:
+    """Large centred number, readable from across the room, with an instruction below."""
+    number = str(seconds)
+    (width, height), _ = cv2.getTextSize(number, FONT, COUNTDOWN_SCALE, COUNTDOWN_THICKNESS)
+    origin = ((img.shape[1] - width) // 2, (img.shape[0] + height) // 2)
+    cv2.putText(img, number, origin, FONT, COUNTDOWN_SCALE, WHITE, COUNTDOWN_THICKNESS, cv2.LINE_AA)
+    draw_prompt(img, [label])
+
+
+def draw_progress(img: NDArray[np.uint8], label: str, progress: float) -> None:
+    """Bottom bar filled to `progress` in [0, 1], with a label above it."""
+    width = int(img.shape[1] * PROGRESS_WIDTH_FRACTION)
+    x = (img.shape[1] - width) // 2
+    y = img.shape[0] - MARGIN_PX - PROGRESS_HEIGHT_PX
+    track = img[y : y + PROGRESS_HEIGHT_PX, x : x + width]
+    track[:] = (track * (1 - PANEL_ALPHA)).astype(np.uint8)
+    track[:, : int(width * min(progress, 1.0))] = WHITE
+
+    label_width, label_height = _panel_size([label], PROMPT_SCALE)
+    label_x = (img.shape[1] - label_width) // 2
+    _draw_panel(img, [label], PROMPT_SCALE, label_x, y - label_height - PADDING_PX)
 
 
 def _ascii(text: str) -> str:

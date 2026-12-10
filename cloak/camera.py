@@ -7,9 +7,11 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from cloak.imaging import CAP_SIZE
+
 log = logging.getLogger(__name__)
 
-CAP_W, CAP_H = 1280, 720
+CAP_W, CAP_H = CAP_SIZE
 CAP_FPS = 30
 
 BACKENDS = (("DSHOW", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF))
