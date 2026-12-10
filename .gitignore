@@ -1,0 +1,31 @@
+# Planning notes and assistant instructions
+.project/
+CLAUDE.md
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# Web
+node_modules/
+web/dist/
+web/public/models/
+web/public/mediapipe/
+
+# Model weights (downloaded during setup)
+models/
+*.pt
+*.onnx
+*.tflite
+
+# Recordings and raw evaluation video
+recordings/
+eval/data/raw/
+
+# Benchmark environments
+bench/envs/
+
+# Environment files
+.env*
