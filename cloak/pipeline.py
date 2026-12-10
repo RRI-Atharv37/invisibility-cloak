@@ -30,8 +30,19 @@ class Pipeline:
         self._plate = plate
         self._plate_proc = downscale(plate.image, PROC_SIZE).astype(np.uint8)
 
+    @property
+    def plate_proc(self) -> NDArray[np.uint8]:
+        assert self._plate_proc is not None
+        return self._plate_proc
+
     def set_mask_source(self, source: MaskSource) -> None:
         self._source = source
+
+    def prepare(self, frame: Frame) -> FrameContext:
+        """The processing-size views of a frame that mask sources read."""
+        proc_bgr = downscale(frame.image, PROC_SIZE)
+        lab_L, lab_ab = to_lab(proc_bgr)
+        return FrameContext(frame, proc_bgr, lab_L, lab_ab, person=None)
 
     def process(self, frame: Frame) -> FrameResult:
         """Hide the cloak in one frame. Needs a plate and a mask source to be set."""
@@ -40,9 +51,7 @@ class Pipeline:
         assert self._source is not None
 
         with self._timer.stage("prep"):
-            proc_bgr = downscale(frame.image, PROC_SIZE)
-            lab_L, lab_ab = to_lab(proc_bgr)
-            ctx = FrameContext(frame, proc_bgr, lab_L, lab_ab, person=None)
+            ctx = self.prepare(frame)
         with self._timer.stage("mask"):
             prob = self._source.probability(ctx)
         with self._timer.stage("upscale"):
@@ -53,7 +62,7 @@ class Pipeline:
             output = np.clip(blended, 0, 255).astype(np.uint8)
 
         layers: dict[str, NDArray[Any]] = {
-            "frame": proc_bgr,
+            "frame": ctx.proc_bgr,
             "plate": self._plate_proc,
             "prob": prob,
             "alpha": prob,

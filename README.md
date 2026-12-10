@@ -11,9 +11,20 @@ uv sync
 uv run cloak
 ```
 
-Press Space, step out of the frame while the background is captured, then come back holding a
-coloured cloth. `K` changes the cloth colour (green, blue, red, yellow), `P` recaptures the
-background, `H` toggles the timing overlay, `Q` quits.
+Press Space and step out of the frame while the background is captured. The app then ranks cloth
+colours by how well they stand out from your room. Press Space again and hold your cloth so it
+fills the box; the colour model is fitted from two seconds of video. `L` reuses the last cloth
+instead.
+
+| Key | Action |
+|---|---|
+| `B` | switch between the calibrated model and a fixed HSV threshold |
+| `K` | in HSV mode, change the preset (green, blue, red, yellow) |
+| `[` `]` | narrow or widen the colour tolerance |
+| `R` | pick and calibrate a new cloth |
+| `P` | recapture the background |
+| `H` | toggle the timing overlay |
+| `Q` | quit |
 
 `uv run cloak calibrate-camera` prints which camera settings your driver accepts.
 

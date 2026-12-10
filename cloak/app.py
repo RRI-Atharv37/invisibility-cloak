@@ -3,20 +3,26 @@ import enum
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
 from cloak.camera import Camera, CameraOpenError, CameraStatus, Frame
+from cloak.color.advisor import ColorAdvice, model_background_leak, rank_cloth_colors
+from cloak.color.calibration import CALIBRATION_BOX, CalibrationError, CalibrationSession, Rect
+from cloak.color.chroma_model import ChromaMaskSource, ChromaModel, load_model, save_model
 from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
-from cloak.imaging import CAP_SIZE
+from cloak.imaging import CAP_SIZE, PROC_SIZE
 from cloak.pipeline import Pipeline
 from cloak.plate.median import MedianPlateBuilder
 from cloak.timing import StageTimer
 from cloak.ui.overlay import (
     TOAST_DURATION_S,
+    draw_advisor,
+    draw_box,
     draw_countdown,
     draw_hud,
     draw_progress,
@@ -32,6 +38,13 @@ KEY_SPACE = 32
 NO_KEY = -1
 COUNTDOWN_S = 3.0
 DEFAULT_PRESET = "green"
+MODEL_PATH = Path.home() / ".cache" / "invisibility-cloak" / "last_model.json"
+K_SCALE_STEP = 0.25
+K_SCALE_RANGE = (1.0, 4.0)
+LEAK_WARNING_FRACTION = 0.005
+LIVE_HINT = "B: compare with HSV   [ ]: tolerance   R: new cloth   P: background"
+ADVISOR_PROMPT = "Pick a cloth in a 'good' colour. Space: calibrate"
+CALIBRATION_PROMPT = "Hold the cloth so it fills the box"
 SETUP_PROMPT = ["Camera ready. Space: capture the background", "H: HUD   Q: quit"]
 WAITING_PROMPT = ["Waiting for the camera. Is another app using it?", "Q: quit"]
 
@@ -39,6 +52,8 @@ WAITING_PROMPT = ["Waiting for the camera. Is another app using it?", "Q: quit"]
 class AppState(enum.Enum):
     CAMERA_SETUP = enum.auto()
     PLATE_STEP_OUT = enum.auto()
+    ADVISOR = enum.auto()
+    CALIBRATING = enum.auto()
     LIVE = enum.auto()
 
 
@@ -53,6 +68,10 @@ class AppContext:
     builder: MedianPlateBuilder = field(default_factory=MedianPlateBuilder)
     started: float = field(default_factory=time.perf_counter)
     countdown_started: float = 0.0
+    advice: list[ColorAdvice] = field(default_factory=list[ColorAdvice])
+    calibration: CalibrationSession = field(default_factory=CalibrationSession)
+    model: ChromaModel | None = None  # set before LIVE is entered
+    baseline: bool = False  # LIVE shows the HSV v0 mask instead of the calibrated one
     toast: str = ""
     toast_started: float = 0.0
 
@@ -87,7 +106,6 @@ def _run_window(camera: Camera, status: CameraStatus) -> None:
     cv2.imshow(WINDOW, waiting)
     timer = StageTimer()
     pipeline = Pipeline(timer)
-    pipeline.set_mask_source(HsvMaskSource(DEFAULT_PRESET))
     ctx: AppContext | None = None
     state = AppState.CAMERA_SETUP
     show_hud = True
@@ -145,19 +163,87 @@ def _plate_step_out(ctx: AppContext, key: int) -> AppState:
     if not ctx.builder.done:
         return AppState.PLATE_STEP_OUT
     ctx.pipeline.set_plate(ctx.builder.build())
-    ctx.show_toast(f"Cloak colour: {ctx.preset}   K: change   P: recapture background")
-    return AppState.LIVE
+    return _start_advisor(ctx)
+
+
+def _advisor(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    if key == KEY_SPACE:
+        return _start_calibration(ctx)
+    if key in (ord("p"), ord("P")):
+        return _start_plate_capture(ctx)
+    saved = MODEL_PATH.is_file()
+    if saved and key in (ord("l"), ord("L")):
+        try:
+            model = load_model(MODEL_PATH)
+        except (ValueError, KeyError) as error:
+            log.warning("could not read %s: %s", MODEL_PATH, error)
+            ctx.show_toast("The saved cloth could not be read - calibrate again")
+        else:
+            ctx.show_toast(LIVE_HINT)
+            return _start_live(ctx, model)
+    draw_advisor(ctx.view, ctx.advice)
+    draw_prompt(ctx.view, [ADVISOR_PROMPT, "L: load last cloth"] if saved else [ADVISOR_PROMPT])
+    return AppState.ADVISOR
+
+
+def _calibrating(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    # Sampling waits for the countdown: whoever pressed Space still has to get the cloth in place.
+    remaining = COUNTDOWN_S - (time.perf_counter() - ctx.countdown_started)
+    if remaining > 0:
+        draw_box(ctx.view, _on_display(CALIBRATION_BOX), 0.0)
+        draw_prompt(ctx.view, [CALIBRATION_PROMPT, f"Starting in {int(np.ceil(remaining))}"])
+        return AppState.CALIBRATING
+
+    ctx.calibration.add(ctx.pipeline.prepare(ctx.frame), ctx.frame.t)
+    draw_box(ctx.view, _on_display(CALIBRATION_BOX), ctx.calibration.progress)
+    draw_prompt(ctx.view, [CALIBRATION_PROMPT])
+    if not ctx.calibration.done:
+        return AppState.CALIBRATING
+    try:
+        model = ctx.calibration.finish()
+    except CalibrationError as error:
+        log.debug("calibration rejected: %s", error)
+        ctx.show_toast("Not enough cloth in the box — try again")
+        return _start_calibration(ctx)
+
+    means = ", ".join(f"({a:.1f}, {b:.1f})" for a, b in model.means)
+    log.info("fitted K=%d, a*b* means: %s", len(model.means), means)
+    save_model(model, MODEL_PATH)
+    leak = model_background_leak(model, ctx.pipeline.plate_proc, None)
+    log.debug("background leak: %.4f", leak)
+    if leak > LEAK_WARNING_FRACTION:
+        ctx.show_toast("This colour also appears in your background — expect leaks")
+    else:
+        ctx.show_toast(LIVE_HINT)
+    return _start_live(ctx, model)
 
 
 def _live(ctx: AppContext, key: int) -> AppState:
+    assert ctx.model is not None
     if key in (ord("p"), ord("P")):
         ctx.view = _mirrored(ctx.frame.image)
         return _start_plate_capture(ctx)
-    if key in (ord("k"), ord("K")):
+    if key in (ord("r"), ord("R")):
+        ctx.view = _mirrored(ctx.frame.image)
+        return _start_advisor(ctx)
+    if key in (ord("b"), ord("B")):
+        ctx.baseline = not ctx.baseline
+        _apply_mask_source(ctx)
+        ctx.show_toast("Baseline: HSV v0" if ctx.baseline else "Calibrated colour model")
+    if key in (ord("k"), ord("K")) and ctx.baseline:
         names = list(HSV_PRESETS)
         ctx.preset = names[(names.index(ctx.preset) + 1) % len(names)]
-        ctx.pipeline.set_mask_source(HsvMaskSource(ctx.preset))
+        _apply_mask_source(ctx)
         ctx.show_toast(f"Cloak colour: {ctx.preset}")
+    if key in (ord("["), ord("]")):
+        step = K_SCALE_STEP if key == ord("]") else -K_SCALE_STEP
+        low, high = K_SCALE_RANGE
+        k_scale = min(max(ctx.model.k_scale + step, low), high)
+        ctx.model = replace(ctx.model, k_scale=k_scale)
+        _apply_mask_source(ctx)
+        ctx.show_toast(f"Colour tolerance: {k_scale:.2f}")
     ctx.view = _mirrored(ctx.pipeline.process(ctx.frame).output_bgr)
     return AppState.LIVE
 
@@ -165,6 +251,8 @@ def _live(ctx: AppContext, key: int) -> AppState:
 STATE_HANDLERS: dict[AppState, Callable[[AppContext, int], AppState]] = {
     AppState.CAMERA_SETUP: _camera_setup,
     AppState.PLATE_STEP_OUT: _plate_step_out,
+    AppState.ADVISOR: _advisor,
+    AppState.CALIBRATING: _calibrating,
     AppState.LIVE: _live,
 }
 
@@ -174,6 +262,39 @@ def _start_plate_capture(ctx: AppContext) -> AppState:
     ctx.countdown_started = time.perf_counter()
     ctx.toast = ""
     return AppState.PLATE_STEP_OUT
+
+
+def _start_advisor(ctx: AppContext) -> AppState:
+    ctx.advice = rank_cloth_colors(ctx.pipeline.plate_proc, None)
+    log.debug("advisor: %s", ", ".join(f"{a.name} {a.score:.0%}" for a in ctx.advice))
+    ctx.toast = ""
+    return AppState.ADVISOR
+
+
+def _start_calibration(ctx: AppContext) -> AppState:
+    ctx.calibration = CalibrationSession()
+    ctx.countdown_started = time.perf_counter()
+    return AppState.CALIBRATING
+
+
+def _start_live(ctx: AppContext, model: ChromaModel) -> AppState:
+    ctx.model = model
+    ctx.baseline = False
+    _apply_mask_source(ctx)
+    return AppState.LIVE
+
+
+def _apply_mask_source(ctx: AppContext) -> None:
+    assert ctx.model is not None
+    source = HsvMaskSource(ctx.preset) if ctx.baseline else ChromaMaskSource(ctx.model)
+    ctx.pipeline.set_mask_source(source)
+
+
+def _on_display(rect: Rect) -> Rect:
+    """Map a processing-space rectangle onto the mirrored capture-size preview."""
+    scale = CAP_SIZE[0] // PROC_SIZE[0]
+    mirrored_x = PROC_SIZE[0] - rect.x - rect.w
+    return Rect(mirrored_x * scale, rect.y * scale, rect.w * scale, rect.h * scale)
 
 
 def _mirrored(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
