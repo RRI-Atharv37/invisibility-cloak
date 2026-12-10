@@ -11,6 +11,8 @@ uv sync
 uv run cloak
 ```
 
+`uv run cloak calibrate-camera` prints which camera settings your driver accepts.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

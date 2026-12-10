@@ -15,6 +15,7 @@ log = logging.getLogger(__name__)
 WINDOW = "Invisibility Cloak"
 KEY_ESC = 27
 SETUP_PROMPT = ["Camera ready. Space: continue (next sprint)", "H: HUD   Q: quit"]
+WAITING_PROMPT = ["Waiting for the camera. Is another app using it?", "Q: quit"]
 
 
 def run_live(args: argparse.Namespace) -> int:
@@ -35,6 +36,11 @@ def run_live(args: argparse.Namespace) -> int:
 def _show_camera(camera: Camera, status: CameraStatus) -> None:
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, CAP_W, CAP_H)
+    # A camera held by another app can open yet never deliver a frame; the window still needs
+    # content so that it explains itself and can be closed.
+    waiting = np.zeros((CAP_H, CAP_W, 3), dtype=np.uint8)
+    draw_prompt(waiting, WAITING_PROMPT)
+    cv2.imshow(WINDOW, waiting)
     timer = StageTimer()
     show_hud = True
     started = time.perf_counter()
@@ -58,8 +64,7 @@ def _show_camera(camera: Camera, status: CameraStatus) -> None:
             return
         if key in (ord("h"), ord("H")):
             show_hud = not show_hud
-        # Before the first imshow the window does not report itself as visible on every backend.
-        if timer.fps() > 0 and cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+        if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
             return
 
 
