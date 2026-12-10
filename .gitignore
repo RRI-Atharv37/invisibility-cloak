@@ -24,8 +24,9 @@ models/
 recordings/
 eval/data/raw/
 
-# Benchmark environments
+# Benchmark environments and overlay videos
 bench/envs/
+bench/results/*.mp4
 
 # Environment files
 .env*

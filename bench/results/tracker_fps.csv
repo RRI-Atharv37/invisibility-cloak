@@ -1,0 +1,4 @@
+model,commit,gpu,torch,frames,init_s,median_ms,p90_ms,peak_vram_gb,clip
+edgetam,7711e012a30a,NVIDIA GeForce RTX 5050 Laptop GPU,2.15.0+cu132,246,9.38,47.8,52.1,0.47,10_cloth_magic.mp4
+efficienttam_s,abcd061ebd3c,NVIDIA GeForce RTX 5050 Laptop GPU,2.15.0+cu132,246,9.26,66.2,68.4,0.64,10_cloth_magic.mp4
+sam21_tiny,2b90b9f5ceec,NVIDIA GeForce RTX 5050 Laptop GPU,2.15.0+cu132,246,9.27,71.4,75.1,0.73,10_cloth_magic.mp4
