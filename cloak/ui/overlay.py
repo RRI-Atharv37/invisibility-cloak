@@ -30,7 +30,10 @@ VERDICT_COLUMN_PX = 60
 VERDICT_COLOURS = {"good": (90, 220, 90), "risky": (0, 190, 255), "avoid": (70, 70, 255)}
 
 
-def draw_hud(img: NDArray[np.uint8], timer: StageTimer, status: CameraStatus) -> None:
+def draw_hud(
+    img: NDArray[np.uint8], timer: StageTimer, status: CameraStatus, stats: dict[str, float]
+) -> None:
+    """Timing and camera panel; `stats` is empty outside LIVE."""
     lines = [f"{timer.fps():.1f} fps"]
     lines += [f"{name}  {ms:.1f} ms" for name, ms in timer.medians_ms().items()]
     lines += [
@@ -38,6 +41,11 @@ def draw_hud(img: NDArray[np.uint8], timer: StageTimer, status: CameraStatus) ->
         "AE locked" if status.exposure_locked else "AE auto",
         "AWB locked" if status.wb_locked else "AWB auto",
     ]
+    if stats:
+        lines += [
+            "gain  " + " ".join(f"{stats[f'gain_{c}']:.2f}" for c in "bgr"),
+            "offset  " + " ".join(f"{stats[f'offset_{c}']:.1f}" for c in "bgr"),
+        ]
     _draw_panel(img, lines, HUD_SCALE, MARGIN_PX, MARGIN_PX)
 
 

@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from cloak.assets import model_path
 from cloak.camera import Camera, CameraOpenError, CameraStatus, Frame
 from cloak.color.advisor import ColorAdvice, model_background_leak, rank_cloth_colors
 from cloak.color.calibration import CALIBRATION_BOX, CalibrationError, CalibrationSession, Rect
@@ -22,6 +23,7 @@ from cloak.color.chroma_model import (
 )
 from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
 from cloak.imaging import CAP_SIZE, PROC_SIZE
+from cloak.person.segmenter import PersonModelError, PersonSegmenter
 from cloak.pipeline import Pipeline
 from cloak.plate.median import MedianPlateBuilder
 from cloak.timing import StageTimer
@@ -48,8 +50,17 @@ MODEL_PATH = Path.home() / ".cache" / "invisibility-cloak" / "last_model.json"
 K_SCALE_STEP = 0.25
 K_SCALE_RANGE = (1.0, 4.0)
 LEAK_WARNING_FRACTION = 0.005
-LIVE_HINT = "1-4: stages   B: HSV   [ ]: tolerance   R: new cloth   P: background"
-STAGE_KEYS = {ord("1"): "cleanup", ord("2"): "temporal", ord("3"): "refine", ord("4"): "despill"}
+LIVE_HINT = "1-7: stages   B: HSV   [ ]: tolerance   R: new cloth   P: background"
+STAGE_KEYS = {
+    ord("1"): "cleanup",
+    ord("2"): "temporal",
+    ord("3"): "refine",
+    ord("4"): "despill",
+    ord("5"): "guard",
+    ord("6"): "photometric",
+    ord("7"): "plate_update",
+}
+NO_GUARD_MESSAGE = "person guard unavailable"
 ADVISOR_PROMPT = "Pick a cloth in a 'good' colour. Space: calibrate"
 CALIBRATION_PROMPT = "Hold the cloth so it fills the box"
 SETUP_PROMPT = ["Camera ready. Space: capture the background", "H: HUD   Q: quit"]
@@ -79,6 +90,7 @@ class AppContext:
     calibration: CalibrationSession = field(default_factory=CalibrationSession)
     model: ChromaModel | None = None  # set before LIVE is entered
     baseline: bool = False  # LIVE shows the HSV v0 mask instead of the calibrated one
+    stats: dict[str, float] = field(default_factory=dict[str, float])  # of the last LIVE frame
     toast: str = ""
     toast_started: float = 0.0
 
@@ -113,6 +125,24 @@ def _run_window(camera: Camera, status: CameraStatus) -> None:
     cv2.imshow(WINDOW, waiting)
     timer = StageTimer()
     pipeline = Pipeline(timer)
+    segmenter = _load_person_segmenter()
+    pipeline.set_person_segmenter(segmenter)
+    try:
+        _run_loop(camera, status, timer, pipeline)
+    finally:
+        if segmenter is not None:
+            segmenter.close()
+
+
+def _load_person_segmenter() -> PersonSegmenter | None:
+    try:
+        return PersonSegmenter(model_path("selfie_landscape"))
+    except (OSError, PersonModelError) as error:
+        log.warning("%s: %s", NO_GUARD_MESSAGE, error)
+        return None
+
+
+def _run_loop(camera: Camera, status: CameraStatus, timer: StageTimer, pipeline: Pipeline) -> None:
     ctx: AppContext | None = None
     state = AppState.CAMERA_SETUP
     show_hud = True
@@ -124,12 +154,15 @@ def _run_window(camera: Camera, status: CameraStatus) -> None:
         if frame is not None:
             if ctx is None:
                 ctx = AppContext(status, timer, pipeline, frame, frame.image)
+                if not pipeline.has_person_segmenter:
+                    ctx.show_toast(NO_GUARD_MESSAGE)
             ctx.frame = frame
+            ctx.stats = {}
             state = STATE_HANDLERS[state](ctx, pending_key)
             pending_key = NO_KEY
             with timer.stage("display"):
                 if show_hud:
-                    draw_hud(ctx.view, timer, status)
+                    draw_hud(ctx.view, timer, status, ctx.stats)
                 if ctx.toast:
                     draw_toast(ctx.view, ctx.toast, time.perf_counter() - ctx.toast_started)
                 cv2.imshow(WINDOW, ctx.view)
@@ -218,7 +251,7 @@ def _calibrating(ctx: AppContext, key: int) -> AppState:
     means = ", ".join(f"({a:.1f}, {b:.1f})" for a, b in model.means)
     log.info("fitted K=%d, a*b* means: %s", len(model.means), means)
     save_model(model, MODEL_PATH)
-    leak = model_background_leak(model, ctx.pipeline.plate_proc, None)
+    leak = model_background_leak(model, ctx.pipeline.plate_proc, ctx.pipeline.plate_person_free())
     log.debug("background leak: %.4f", leak)
     if leak > LEAK_WARNING_FRACTION:
         ctx.show_toast("This colour also appears in your background — expect leaks")
@@ -252,11 +285,10 @@ def _live(ctx: AppContext, key: int) -> AppState:
         _apply_mask_source(ctx)
         ctx.show_toast(f"Colour tolerance: {k_scale:.2f}")
     if key in STAGE_KEYS:
-        stage = STAGE_KEYS[key]
-        enabled = not getattr(ctx.pipeline.config, stage)
-        ctx.pipeline.set_config(replace(ctx.pipeline.config, **{stage: enabled}))
-        ctx.show_toast(f"{stage.capitalize()}: {'on' if enabled else 'off'}")
-    ctx.view = _mirrored(ctx.pipeline.process(ctx.frame).output_bgr)
+        _toggle_stage(ctx, STAGE_KEYS[key])
+    result = ctx.pipeline.process(ctx.frame)
+    ctx.stats = result.stats
+    ctx.view = _mirrored(result.output_bgr)
     return AppState.LIVE
 
 
@@ -269,6 +301,16 @@ STATE_HANDLERS: dict[AppState, Callable[[AppContext, int], AppState]] = {
 }
 
 
+def _toggle_stage(ctx: AppContext, stage: str) -> None:
+    if stage == "guard" and not ctx.pipeline.has_person_segmenter:
+        ctx.show_toast(NO_GUARD_MESSAGE)
+        return
+    enabled = not getattr(ctx.pipeline.config, stage)
+    ctx.pipeline.set_config(replace(ctx.pipeline.config, **{stage: enabled}))
+    name = stage.replace("_", " ").capitalize()
+    ctx.show_toast(f"{name}: {'on' if enabled else 'off'}")
+
+
 def _start_plate_capture(ctx: AppContext) -> AppState:
     ctx.builder = MedianPlateBuilder()
     ctx.countdown_started = time.perf_counter()
@@ -277,7 +319,7 @@ def _start_plate_capture(ctx: AppContext) -> AppState:
 
 
 def _start_advisor(ctx: AppContext) -> AppState:
-    ctx.advice = rank_cloth_colors(ctx.pipeline.plate_proc, None)
+    ctx.advice = rank_cloth_colors(ctx.pipeline.plate_proc, ctx.pipeline.plate_person_free())
     log.debug("advisor: %s", ", ".join(f"{a.name} {a.score:.0%}" for a in ctx.advice))
     ctx.toast = ""
     return AppState.ADVISOR

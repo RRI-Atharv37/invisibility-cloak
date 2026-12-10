@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import cv2
@@ -12,12 +12,25 @@ from cloak.mask.cleanup import clean_mask
 from cloak.mask.refine import refine_alpha
 from cloak.mask.temporal import TemporalFilter
 from cloak.masksource import FrameContext, MaskSource
-from cloak.plate.model import Plate
+from cloak.person.segmenter import PersonSegmenter
+from cloak.plate.model import Plate, update_plate
+from cloak.plate.photometric import (
+    FIT_SIZE,
+    FULL_WEIGHT,
+    IDENTITY,
+    apply_color_transform,
+    fit_color_transform,
+)
 from cloak.timing import StageTimer
 
 PRESENT_AREA = 0.005  # fraction of the frame the cloak must cover to count as being there
 FADE_IN_FRAMES = 12
 FADE_OUT_FRAMES = 8
+SEGMENTER_FRAME_MS = 33  # timestamps only have to increase; real time could repeat a value
+NO_CLOAK_ALPHA = 0.02  # below this a pixel shows the room, not the cloak
+NO_PERSON_PROB = 0.2
+STILL_LEVELS = 10  # gray levels of change above which a pixel is not trusted for the plate
+PLATE_UPDATE_EVERY_N_FRAMES = 4  # a changed background is 90 % absorbed after about 3 s
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +39,9 @@ class PipelineConfig:
     temporal: bool = True
     refine: bool = True
     despill: bool = True
+    guard: bool = True
+    photometric: bool = True
+    plate_update: bool = True
 
 
 class PresenceFade:
@@ -44,7 +60,8 @@ class PresenceFade:
 @dataclass(slots=True)
 class FrameResult:
     output_bgr: NDArray[np.uint8]  # capture size, unmirrored
-    # Processing size: "frame", "plate", "prob", "clean", "alpha", "alpha_refined".
+    # Processing size: "frame", "plate", "plate_matched", "prob", "clean", "alpha",
+    # "alpha_refined", and "person" when a segmenter is available.
     layers: dict[str, NDArray[Any]]
     stats: dict[str, float]
 
@@ -57,17 +74,34 @@ class Pipeline:
         self._fade = PresenceFade()
         self._despill_dir: NDArray[np.float64] | None = None
         self._plate: Plate | None = None
-        self._plate_proc: NDArray[np.uint8] | None = None
+        self._plate_proc: NDArray[np.float32] | None = None
         self._source: MaskSource | None = None
+        self._segmenter: PersonSegmenter | None = None
+        self._segmenter_calls = 0
+        self._transform = IDENTITY
+        self._frame_count = 0
 
     def set_plate(self, plate: Plate) -> None:
         self._plate = plate
-        self._plate_proc = downscale(plate.image, PROC_SIZE).astype(np.uint8)
+        self._plate_proc = downscale(plate.image, PROC_SIZE)
+        self._transform = IDENTITY
 
     @property
     def plate_proc(self) -> NDArray[np.uint8]:
         assert self._plate_proc is not None
-        return self._plate_proc
+        return _to_u8(self._plate_proc)
+
+    def set_person_segmenter(self, segmenter: PersonSegmenter | None) -> None:
+        self._segmenter = segmenter
+
+    @property
+    def has_person_segmenter(self) -> bool:
+        return self._segmenter is not None
+
+    def plate_person_free(self) -> NDArray[np.bool_] | None:
+        """Where the plate shows no person, or None without a segmenter."""
+        person = self._segment_person(self.plate_proc)
+        return None if person is None else person < NO_PERSON_PROB
 
     def set_mask_source(self, source: MaskSource) -> None:
         self._source = source
@@ -89,6 +123,7 @@ class Pipeline:
         """Forget earlier frames, so the next cloak fades in from nothing."""
         self._temporal.reset()
         self._fade = PresenceFade()
+        self._transform = IDENTITY
 
     def prepare(self, frame: Frame) -> FrameContext:
         """The processing-size views of a frame that mask sources read."""
@@ -102,42 +137,114 @@ class Pipeline:
         assert self._plate_proc is not None
         assert self._source is not None
 
+        cfg = self._cfg
+        self._frame_count += 1
         with self._timer.stage("prep"):
             ctx = self.prepare(frame)
+        with self._timer.stage("person"):
+            # The plate stages need it too, so switching the guard off does not stop it.
+            if cfg.guard or cfg.photometric or cfg.plate_update:
+                ctx = replace(ctx, person=self._segment_person(frame.image))
         with self._timer.stage("mask"):
             prob = self._source.probability(ctx)
         # Disabled stages are still timed, so the HUD shows them drop to zero.
         with self._timer.stage("cleanup"):
             mask = prob
-            if self._cfg.cleanup:
-                mask = clean_mask(prob, ctx.person).astype(np.float32)
+            if cfg.cleanup:
+                mask = clean_mask(prob, ctx.person if cfg.guard else None).astype(np.float32)
         with self._timer.stage("temporal"):
             alpha = mask
-            if self._cfg.temporal:
+            # The plate update reads the filter's motion estimate, even with smoothing off.
+            if cfg.temporal or cfg.plate_update:
                 gray = cv2.cvtColor(ctx.proc_bgr, cv2.COLOR_BGR2GRAY)
-                alpha = self._temporal.apply(mask, np.asarray(gray, dtype=np.uint8))
+                smoothed = self._temporal.apply(mask, np.asarray(gray, dtype=np.uint8))
+                if cfg.temporal:
+                    alpha = smoothed
         with self._timer.stage("refine"):
-            if self._cfg.refine:
+            if cfg.refine:
                 alpha_cap = refine_alpha(alpha, to_gray_f32(frame.image))
             else:
                 height, width = frame.image.shape[:2]
                 alpha_cap = upscale(alpha, (width, height))
+        with self._timer.stage("photometric"):
+            fit_samples = 0
+            plate_cap, plate_proc = self._plate.image, self._plate_proc
+            if cfg.photometric:
+                fit_samples = self._fit_transform(ctx, alpha)
+                plate_cap = apply_color_transform(plate_cap, self._transform)
+                plate_proc = apply_color_transform(plate_proc, self._transform)
+            else:
+                self._transform = IDENTITY
         with self._timer.stage("composite"):
-            alpha_cap = alpha_cap * np.float32(self._fade.update(alpha))
-            blended = composite(frame.image, self._plate.image, alpha_cap)
+            faded = alpha_cap * np.float32(self._fade.update(alpha))
+            blended = composite(frame.image, plate_cap, faded)
         with self._timer.stage("despill"):
-            if self._cfg.despill and self._despill_dir is not None:
-                blended = despill(blended, alpha_cap, self._despill_dir)
+            if cfg.despill and self._despill_dir is not None:
+                blended = despill(blended, faded, self._despill_dir)
         with self._timer.stage("output"):
-            # Saturating conversion in OpenCV, about ten times faster than clip + astype.
-            output = np.asarray(cv2.convertScaleAbs(blended), dtype=np.uint8)
-
+            output = _to_u8(blended)
         layers: dict[str, NDArray[Any]] = {
             "frame": ctx.proc_bgr,
-            "plate": self._plate_proc,
+            "plate": self.plate_proc,
+            "plate_matched": _to_u8(plate_proc),
             "prob": prob,
             "clean": (mask * 255).astype(np.uint8),
             "alpha": alpha,
-            "alpha_refined": downscale(alpha_cap, PROC_SIZE),
+            "alpha_refined": downscale(faded, PROC_SIZE),
         }
-        return FrameResult(output, layers, {"cloak_fraction": float(alpha.mean())})
+        if ctx.person is not None:
+            layers["person"] = ctx.person
+        # After compositing, so this frame is blended with the plate its transform was fitted to.
+        with self._timer.stage("plate_update"):
+            if cfg.plate_update and self._frame_count % PLATE_UPDATE_EVERY_N_FRAMES == 0:
+                # The unfaded alpha: a cloak that is still fading in must not enter the plate.
+                self._update_plate(ctx, alpha_cap)
+
+        stats = {"cloak_fraction": float(alpha.mean()), "fit_samples": float(fit_samples)}
+        for i, channel in enumerate("bgr"):
+            stats[f"gain_{channel}"] = float(self._transform.gain[i])
+            stats[f"offset_{channel}"] = float(self._transform.offset[i])
+        return FrameResult(output, layers, stats)
+
+    def _segment_person(self, bgr: NDArray[np.uint8]) -> NDArray[np.float32] | None:
+        if self._segmenter is None:
+            return None
+        self._segmenter_calls += 1
+        return self._segmenter.segment(bgr, self._segmenter_calls * SEGMENTER_FRAME_MS)
+
+    def _fit_transform(self, ctx: FrameContext, alpha_proc: NDArray[np.float32]) -> int:
+        """Update the plate-to-frame colour transform; returns how many pixels it could use."""
+        assert self._plate is not None
+        assert self._plate_proc is not None
+        visible = alpha_proc < NO_CLOAK_ALPHA
+        if ctx.person is not None:
+            visible &= ctx.person < NO_PERSON_PROB
+        visible &= downscale(self._plate.observed, PROC_SIZE) > 0
+        weight = downscale(visible.astype(np.float32), FIT_SIZE)
+        self._transform = fit_color_transform(
+            downscale(self._plate_proc, FIT_SIZE),
+            downscale(ctx.proc_bgr, FIT_SIZE).astype(np.float32),
+            weight,
+            self._transform,
+        )
+        return int(np.count_nonzero(weight > FULL_WEIGHT))
+
+    def _update_plate(self, ctx: FrameContext, alpha_cap: NDArray[np.float32]) -> None:
+        assert self._plate is not None
+        motion = self._temporal.motion
+        # Without a person map, someone standing still would be absorbed into the background.
+        if motion is None or ctx.person is None:
+            return
+        quiet = (ctx.person < NO_PERSON_PROB) & (motion < STILL_LEVELS)
+        height, width = alpha_cap.shape
+        quiet_cap = cv2.resize(
+            quiet.view(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST
+        )
+        eligible = (alpha_cap < NO_CLOAK_ALPHA) & (np.asarray(quiet_cap) > 0)
+        update_plate(self._plate, ctx.frame.image, eligible, self._transform)
+        self._plate_proc = downscale(self._plate.image, PROC_SIZE)
+
+
+def _to_u8(img: NDArray[np.float32]) -> NDArray[np.uint8]:
+    # Saturating conversion in OpenCV, about ten times faster than clip + astype.
+    return np.asarray(cv2.convertScaleAbs(img), dtype=np.uint8)

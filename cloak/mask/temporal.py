@@ -18,13 +18,16 @@ class TemporalFilter:
     def __init__(self) -> None:
         self._alpha: NDArray[np.float32] | None = None
         self._gray: NDArray[np.uint8] | None = None
+        # Blurred change since the previous frame in gray levels; None on the first frame.
+        self.motion: NDArray[np.uint8] | None = None
 
     def apply(self, mask: NDArray[np.float32], gray_u8: NDArray[np.uint8]) -> NDArray[np.float32]:
         if self._alpha is None or self._gray is None:
             alpha = mask
         else:
             change = cv2.blur(cv2.absdiff(gray_u8, self._gray), (MOTION_BLUR_PX, MOTION_BLUR_PX))
-            motion = np.minimum(np.asarray(change, dtype=np.float32) / MOTION_FULL_SCALE, 1.0)
+            self.motion = np.asarray(change, dtype=np.uint8)
+            motion = np.minimum(self.motion.astype(np.float32) / MOTION_FULL_SCALE, 1.0)
             weight = EMA_BASE + EMA_MOTION_GAIN * motion
             alpha = (self._alpha + weight * (mask - self._alpha)).astype(np.float32)
         self._alpha, self._gray = alpha, gray_u8
@@ -33,3 +36,4 @@ class TemporalFilter:
     def reset(self) -> None:
         self._alpha = None
         self._gray = None
+        self.motion = None
