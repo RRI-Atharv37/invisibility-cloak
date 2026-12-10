@@ -21,6 +21,20 @@ FPS_SAMPLE_FRAMES = 30
 FPS_TIMEOUT_S = 3.0
 JOIN_TIMEOUT_S = 1.0
 READ_RETRY_S = 0.01
+PROBED_PROPERTIES = (
+    ("FRAME_WIDTH", cv2.CAP_PROP_FRAME_WIDTH),
+    ("FRAME_HEIGHT", cv2.CAP_PROP_FRAME_HEIGHT),
+    ("FPS", cv2.CAP_PROP_FPS),
+    ("FOURCC", cv2.CAP_PROP_FOURCC),
+    ("AUTO_EXPOSURE", cv2.CAP_PROP_AUTO_EXPOSURE),
+    ("EXPOSURE", cv2.CAP_PROP_EXPOSURE),
+    ("AUTO_WB", cv2.CAP_PROP_AUTO_WB),
+    ("WB_TEMPERATURE", cv2.CAP_PROP_WB_TEMPERATURE),
+    ("GAIN", cv2.CAP_PROP_GAIN),
+    ("BRIGHTNESS", cv2.CAP_PROP_BRIGHTNESS),
+    ("FOCUS", cv2.CAP_PROP_FOCUS),
+    ("AUTOFOCUS", cv2.CAP_PROP_AUTOFOCUS),
+)
 
 
 class CameraOpenError(Exception):
@@ -176,3 +190,24 @@ class Camera:
                     self._fps = index / (frame.t - first_t)
                 self._new_frame.notify_all()
             index += 1
+
+
+def probe_camera_properties(index: int) -> None:
+    """Print, per backend, each property's value and whether the driver accepts writing it back."""
+    for backend, api in BACKENDS:
+        cap = _open_backend(index, api)
+        if cap is None:
+            print(f"{backend}: camera {index} could not be opened\n")
+            continue
+        print(f"{backend}, camera {index}")
+        print(f"  {'property':<16}{'get()':>14}  set(same)")
+        for name, prop in PROBED_PROPERTIES:
+            value = cap.get(prop)
+            accepted = "yes" if cap.set(prop, value) else "no"
+            print(f"  {name:<16}{value:>14g}  {accepted}")
+        print()
+        # Writing exposure or white balance switches some drivers to manual, and the setting
+        # outlives this process.
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, AUTO_EXPOSURE_ON)
+        cap.set(cv2.CAP_PROP_AUTO_WB, 1)
+        cap.release()
