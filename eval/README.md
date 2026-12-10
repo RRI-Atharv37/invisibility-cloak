@@ -53,3 +53,9 @@ uv run --extra gpu python -m eval.run_eval
 ```
 
 writes `results/results.csv` and `results/summary.md`. `--methods` and `--clips` limit the run.
+
+```
+uv run --extra gpu --group eval python -m eval.figures
+```
+
+then draws `results/metrics.png` and a `results/strip-<id>.png` for each clip.
