@@ -30,5 +30,8 @@ def update_plate(
     """
     seen = invert_color_transform(frame_bgr.astype(np.float32), t)
     mask = eligible_cap.view(np.uint8)
+    # A pixel seen for the first time has nothing worth blending with.
+    first_look = cv2.bitwise_and(mask, (plate.observed == 0).view(np.uint8))
+    cv2.copyTo(seen, first_look, plate.image)
     cv2.accumulateWeighted(seen, plate.image, PLATE_UPDATE_RATE, mask=mask)
     cv2.add(plate.observed, 1.0, dst=plate.observed, mask=mask)

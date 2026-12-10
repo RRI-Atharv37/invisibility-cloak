@@ -27,6 +27,8 @@ SWATCH_GAP_PX = 6
 NAME_COLUMN_PX = 90
 SCORE_COLUMN_PX = 60
 VERDICT_COLUMN_PX = 60
+RECORD_RED = (40, 40, 230)
+RECORD_DOT_PX = 8
 VERDICT_COLOURS = {"good": (90, 220, 90), "risky": (0, 190, 255), "avoid": (70, 70, 255)}
 
 
@@ -47,6 +49,22 @@ def draw_hud(
             "offset  " + " ".join(f"{stats[f'offset_{c}']:.1f}" for c in "bgr"),
         ]
     _draw_panel(img, lines, HUD_SCALE, MARGIN_PX, MARGIN_PX)
+
+
+def draw_label(img: NDArray[np.uint8], text: str) -> None:
+    """Name tag in the top-left corner."""
+    _draw_panel(img, [text], HUD_SCALE, 0, 0)
+
+
+def draw_recording(img: NDArray[np.uint8], elapsed_s: float) -> None:
+    """Red dot and running time in the top-right corner."""
+    minutes, seconds = divmod(int(elapsed_s), 60)
+    text = f"    {minutes}:{seconds:02d}"
+    width, height = _panel_size([text], TOAST_SCALE)
+    x = img.shape[1] - width - MARGIN_PX
+    _draw_panel(img, [text], TOAST_SCALE, x, MARGIN_PX)
+    centre = (x + PADDING_PX + RECORD_DOT_PX, MARGIN_PX + height // 2)
+    cv2.circle(img, centre, RECORD_DOT_PX, RECORD_RED, cv2.FILLED, cv2.LINE_AA)
 
 
 def draw_prompt(img: NDArray[np.uint8], lines: list[str]) -> None:

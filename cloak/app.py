@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -24,9 +25,12 @@ from cloak.color.chroma_model import (
 from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
 from cloak.imaging import CAP_SIZE, PROC_SIZE
 from cloak.person.segmenter import PersonModelError, PersonSegmenter
-from cloak.pipeline import Pipeline
+from cloak.pipeline import FrameResult, Pipeline
 from cloak.plate.median import MedianPlateBuilder
+from cloak.plate.progressive import ProgressivePlateBuilder
+from cloak.record import ClipRecorder, RecordingError, save_still
 from cloak.timing import StageTimer
+from cloak.ui.debug_grid import compose_debug_grid
 from cloak.ui.overlay import (
     TOAST_DURATION_S,
     draw_advisor,
@@ -35,6 +39,7 @@ from cloak.ui.overlay import (
     draw_hud,
     draw_progress,
     draw_prompt,
+    draw_recording,
     draw_toast,
 )
 
@@ -50,7 +55,12 @@ MODEL_PATH = Path.home() / ".cache" / "invisibility-cloak" / "last_model.json"
 K_SCALE_STEP = 0.25
 K_SCALE_RANGE = (1.0, 4.0)
 LEAK_WARNING_FRACTION = 0.005
-LIVE_HINT = "1-7: stages   B: HSV   [ ]: tolerance   R: new cloth   P: background"
+RECORDINGS_DIR = Path("recordings")
+RECORD_FPS = 30
+PROGRESSIVE_DONE = 0.97
+PROGRESSIVE_MIN = 0.80  # enough for Space to finish early
+PLATE_PERSON_LIMIT = 0.05  # share of a stepped-out plate that may look like a person
+LIVE_HINT = "1-8: stages  C: cinematic  D: debug  V: record  S: still  R: cloth  P: background"
 STAGE_KEYS = {
     ord("1"): "cleanup",
     ord("2"): "temporal",
@@ -59,17 +69,25 @@ STAGE_KEYS = {
     ord("5"): "guard",
     ord("6"): "photometric",
     ord("7"): "plate_update",
+    ord("8"): "align",
+    ord("c"): "cinematic",
+    ord("C"): "cinematic",
 }
 NO_GUARD_MESSAGE = "person guard unavailable"
 ADVISOR_PROMPT = "Pick a cloth in a 'good' colour. Space: calibrate"
 CALIBRATION_PROMPT = "Hold the cloth so it fills the box"
 SETUP_PROMPT = ["Camera ready. Space: capture the background", "H: HUD   Q: quit"]
 WAITING_PROMPT = ["Waiting for the camera. Is another app using it?", "Q: quit"]
+CHOICE_PROMPT = ["1: step out (recommended)   2: stay in frame and move around"]
+PROGRESSIVE_PROMPT = "Move slowly around the room. Space to finish early (needs 80%)"
+CAMERA_MOVED_MESSAGE = "Camera moved — press P to recapture the background"
 
 
 class AppState(enum.Enum):
     CAMERA_SETUP = enum.auto()
+    PLATE_CHOICE = enum.auto()
     PLATE_STEP_OUT = enum.auto()
+    PLATE_PROGRESSIVE = enum.auto()
     ADVISOR = enum.auto()
     CALIBRATING = enum.auto()
     LIVE = enum.auto()
@@ -84,6 +102,10 @@ class AppContext:
     view: NDArray[np.uint8]  # mirrored image the current state draws on
     preset: str = DEFAULT_PRESET
     builder: MedianPlateBuilder = field(default_factory=MedianPlateBuilder)
+    progressive: ProgressivePlateBuilder | None = None  # only while capturing, it is large
+    debug: bool = False  # LIVE shows the layer grid instead of the output
+    recorder: ClipRecorder | None = None
+    camera_lost: bool = False
     started: float = field(default_factory=time.perf_counter)
     countdown_started: float = 0.0
     advice: list[ColorAdvice] = field(default_factory=list[ColorAdvice])
@@ -148,38 +170,44 @@ def _run_loop(camera: Camera, status: CameraStatus, timer: StageTimer, pipeline:
     show_hud = True
     pending_key = NO_KEY
 
-    while True:
-        with timer.stage("capture"):
-            frame = camera.read_latest()
-        if frame is not None:
-            if ctx is None:
-                ctx = AppContext(status, timer, pipeline, frame, frame.image)
-                if not pipeline.has_person_segmenter:
-                    ctx.show_toast(NO_GUARD_MESSAGE)
-            ctx.frame = frame
-            ctx.stats = {}
-            state = STATE_HANDLERS[state](ctx, pending_key)
-            pending_key = NO_KEY
-            with timer.stage("display"):
-                if show_hud:
-                    draw_hud(ctx.view, timer, status, ctx.stats)
-                if ctx.toast:
-                    draw_toast(ctx.view, ctx.toast, time.perf_counter() - ctx.toast_started)
-                cv2.imshow(WINDOW, ctx.view)
-            timer.frame_done()
+    try:
+        while True:
+            with timer.stage("capture"):
+                frame = camera.read_latest()
+            if frame is not None:
+                if ctx is None:
+                    ctx = AppContext(status, timer, pipeline, frame, frame.image)
+                    if not pipeline.has_person_segmenter:
+                        ctx.show_toast(NO_GUARD_MESSAGE)
+                ctx.frame = frame
+                ctx.stats = {}
+                state = STATE_HANDLERS[state](ctx, pending_key)
+                pending_key = NO_KEY
+                with timer.stage("display"):
+                    if ctx.recorder is not None:
+                        draw_recording(ctx.view, ctx.recorder.elapsed_s)
+                    if show_hud:
+                        draw_hud(ctx.view, timer, status, ctx.stats)
+                    if ctx.toast:
+                        draw_toast(ctx.view, ctx.toast, time.perf_counter() - ctx.toast_started)
+                    cv2.imshow(WINDOW, ctx.view)
+                timer.frame_done()
 
-        key = cv2.waitKey(1)
-        if key != NO_KEY:
-            key &= 0xFF
-        if key in (ord("q"), ord("Q"), KEY_ESC):
-            return
-        if key in (ord("h"), ord("H")):
-            show_hud = not show_hud
-        elif key != NO_KEY:
-            # Held until a frame arrives, so a press between frames is not lost.
-            pending_key = key
-        if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-            return
+            key = cv2.waitKey(1)
+            if key != NO_KEY:
+                key &= 0xFF
+            if key in (ord("q"), ord("Q"), KEY_ESC):
+                return
+            if key in (ord("h"), ord("H")):
+                show_hud = not show_hud
+            elif key != NO_KEY:
+                # Held until a frame arrives, so a press between frames is not lost.
+                pending_key = key
+            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                return
+    finally:
+        if ctx is not None:
+            _stop_recording(ctx)
 
 
 def _camera_setup(ctx: AppContext, key: int) -> AppState:
@@ -187,8 +215,42 @@ def _camera_setup(ctx: AppContext, key: int) -> AppState:
     draw_prompt(ctx.view, SETUP_PROMPT)
     _draw_startup_notes(ctx.view, ctx.status.notes, time.perf_counter() - ctx.started)
     if key == KEY_SPACE:
-        return _start_plate_capture(ctx)
+        return _start_plate_choice(ctx)
     return AppState.CAMERA_SETUP
+
+
+def _plate_choice(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    if key == ord("1"):
+        return _start_plate_capture(ctx)
+    if key == ord("2"):
+        # Without a person map there is no telling the user from the room.
+        if ctx.pipeline.has_person_segmenter:
+            ctx.progressive = ProgressivePlateBuilder()
+            ctx.toast = ""
+            return AppState.PLATE_PROGRESSIVE
+        ctx.show_toast(f"{NO_GUARD_MESSAGE} - step out instead")
+    draw_prompt(ctx.view, CHOICE_PROMPT)
+    return AppState.PLATE_CHOICE
+
+
+def _plate_progressive(ctx: AppContext, key: int) -> AppState:
+    assert ctx.progressive is not None
+    ctx.view = _mirrored(ctx.frame.image)
+    if key in (ord("p"), ord("P")):
+        ctx.progressive = None
+        return _start_plate_choice(ctx)
+    person = ctx.pipeline.segment_person(ctx.frame.image)
+    assert person is not None  # PLATE_CHOICE only leads here with a segmenter
+    ctx.progressive.add(ctx.frame.image, person, ctx.frame.t)
+    coverage = ctx.progressive.coverage()
+    draw_progress(ctx.view, PROGRESSIVE_PROMPT, coverage)
+    if coverage < PROGRESSIVE_DONE and not (key == KEY_SPACE and coverage >= PROGRESSIVE_MIN):
+        return AppState.PLATE_PROGRESSIVE
+    log.debug("progressive plate: coverage %.2f", coverage)
+    ctx.pipeline.set_plate(ctx.progressive.build())
+    ctx.progressive = None
+    return _start_advisor(ctx)
 
 
 def _plate_step_out(ctx: AppContext, key: int) -> AppState:
@@ -203,7 +265,10 @@ def _plate_step_out(ctx: AppContext, key: int) -> AppState:
     if not ctx.builder.done:
         return AppState.PLATE_STEP_OUT
     ctx.pipeline.set_plate(ctx.builder.build())
-    return _start_advisor(ctx)
+    state = _start_advisor(ctx)
+    if ctx.pipeline.plate_person_fraction() > PLATE_PERSON_LIMIT:
+        ctx.show_toast("Someone was in frame — press P to retry")
+    return state
 
 
 def _advisor(ctx: AppContext, key: int) -> AppState:
@@ -211,7 +276,7 @@ def _advisor(ctx: AppContext, key: int) -> AppState:
     if key == KEY_SPACE:
         return _start_calibration(ctx)
     if key in (ord("p"), ord("P")):
-        return _start_plate_capture(ctx)
+        return _start_plate_choice(ctx)
     saved = MODEL_PATH.is_file()
     if saved and key in (ord("l"), ord("L")):
         try:
@@ -264,10 +329,16 @@ def _live(ctx: AppContext, key: int) -> AppState:
     assert ctx.model is not None
     if key in (ord("p"), ord("P")):
         ctx.view = _mirrored(ctx.frame.image)
-        return _start_plate_capture(ctx)
+        state = _start_plate_choice(ctx)
+        _stop_recording(ctx)  # after the transition, which clears the toast
+        return state
     if key in (ord("r"), ord("R")):
         ctx.view = _mirrored(ctx.frame.image)
-        return _start_advisor(ctx)
+        state = _start_advisor(ctx)
+        _stop_recording(ctx)
+        return state
+    if key in (ord("d"), ord("D")):
+        ctx.debug = not ctx.debug
     if key in (ord("b"), ord("B")):
         ctx.baseline = not ctx.baseline
         _apply_mask_source(ctx)
@@ -288,13 +359,30 @@ def _live(ctx: AppContext, key: int) -> AppState:
         _toggle_stage(ctx, STAGE_KEYS[key])
     result = ctx.pipeline.process(ctx.frame)
     ctx.stats = result.stats
-    ctx.view = _mirrored(result.output_bgr)
+    clean = _mirrored(result.output_bgr)
+    if key in (ord("s"), ord("S")):
+        _save_still(ctx, clean)
+    if key in (ord("v"), ord("V")):
+        if ctx.recorder is None:
+            _start_recording(ctx)
+        else:
+            _stop_recording(ctx)
+    if ctx.recorder is not None:
+        ctx.recorder.push(clean)
+    lost = result.stats["camera_lost"] > 0
+    if lost and not ctx.camera_lost:
+        ctx.show_toast(CAMERA_MOVED_MESSAGE)
+    ctx.camera_lost = lost
+    # A copy, because the HUD is drawn onto the view while the recorder still holds `clean`.
+    ctx.view = _debug_view(result) if ctx.debug else clean.copy()
     return AppState.LIVE
 
 
 STATE_HANDLERS: dict[AppState, Callable[[AppContext, int], AppState]] = {
     AppState.CAMERA_SETUP: _camera_setup,
+    AppState.PLATE_CHOICE: _plate_choice,
     AppState.PLATE_STEP_OUT: _plate_step_out,
+    AppState.PLATE_PROGRESSIVE: _plate_progressive,
     AppState.ADVISOR: _advisor,
     AppState.CALIBRATING: _calibrating,
     AppState.LIVE: _live,
@@ -309,6 +397,54 @@ def _toggle_stage(ctx: AppContext, stage: str) -> None:
     ctx.pipeline.set_config(replace(ctx.pipeline.config, **{stage: enabled}))
     name = stage.replace("_", " ").capitalize()
     ctx.show_toast(f"{name}: {'on' if enabled else 'off'}")
+
+
+def _save_still(ctx: AppContext, image: NDArray[np.uint8]) -> None:
+    try:
+        path = save_still(image, RECORDINGS_DIR)
+    except OSError as error:
+        log.warning("could not save the still: %s", error)
+        ctx.show_toast("Could not save the still")
+    else:
+        ctx.show_toast(f"Saved {path}")
+
+
+def _start_recording(ctx: AppContext) -> None:
+    recorder = ClipRecorder()
+    path = RECORDINGS_DIR / f"clip-{datetime.now():%Y%m%d-%H%M%S}.mp4"
+    try:
+        recorder.start(path, RECORD_FPS, CAP_SIZE)
+    except (OSError, RecordingError) as error:
+        log.warning("could not start recording: %s", error)
+        ctx.show_toast("Could not start recording")
+        return
+    log.info("recording %s with %s", path, recorder.codec)
+    ctx.recorder = recorder
+
+
+def _stop_recording(ctx: AppContext) -> None:
+    if ctx.recorder is None:
+        return
+    recorder, ctx.recorder = ctx.recorder, None
+    try:
+        path = recorder.stop()
+    except RecordingError as error:
+        log.warning("%s", error)
+        ctx.show_toast("Recording failed")
+        return
+    log.info("saved %s, %d frames dropped", path, recorder.dropped)
+    ctx.show_toast(f"Saved {path}")
+
+
+def _debug_view(result: FrameResult) -> NDArray[np.uint8]:
+    layers = {**result.layers, "output": result.output_bgr}
+    mirrored = {name: np.asarray(cv2.flip(layer, 1)) for name, layer in layers.items()}
+    return compose_debug_grid(mirrored, CAP_SIZE)
+
+
+def _start_plate_choice(ctx: AppContext) -> AppState:
+    ctx.toast = ""
+    return AppState.PLATE_CHOICE
 
 
 def _start_plate_capture(ctx: AppContext) -> AppState:
