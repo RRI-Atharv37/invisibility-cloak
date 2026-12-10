@@ -61,10 +61,11 @@ def draw_label(img: NDArray[np.uint8], text: str) -> None:
     _draw_panel(img, [text], HUD_SCALE, 0, 0)
 
 
-def draw_recording(img: NDArray[np.uint8], elapsed_s: float) -> None:
-    """Red dot and running time in the top-right corner."""
+def draw_recording(img: NDArray[np.uint8], elapsed_s: float, label: str = "") -> None:
+    """Red dot, optional label and running time in the top-right corner."""
     minutes, seconds = divmod(int(elapsed_s), 60)
-    text = f"    {minutes}:{seconds:02d}"
+    clock = f"{minutes}:{seconds:02d}"
+    text = f"    {label} {clock}" if label else f"    {clock}"
     width, height = _panel_size([text], TOAST_SCALE)
     x = img.shape[1] - width - MARGIN_PX
     _draw_panel(img, [text], TOAST_SCALE, x, MARGIN_PX)

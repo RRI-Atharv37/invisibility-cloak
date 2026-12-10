@@ -3,7 +3,7 @@ import enum
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,18 +17,20 @@ from cloak.camera import Camera, CameraOpenError, CameraStatus, Frame
 from cloak.color.advisor import ColorAdvice, model_background_leak, rank_cloth_colors
 from cloak.color.calibration import CALIBRATION_BOX, CalibrationError, CalibrationSession, Rect
 from cloak.color.chroma_model import (
-    MIN_CHROMA,
     ChromaMaskSource,
     ChromaModel,
+    hue_direction,
     load_model,
+    model_to_json,
     save_model,
 )
 from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
-from cloak.gpu import gpu_memory_mb, probe_gpu
+from cloak.gpu import TRACKER_BACKEND, TRACKER_DEVICE, gpu_memory_mb, probe_gpu
 from cloak.imaging import CAP_SIZE, PROC_SIZE
 from cloak.masksource import MaskSource
+from cloak.offline.session import RawSessionWriter
 from cloak.person.segmenter import PersonModelError, PersonSegmenter
-from cloak.pipeline import FrameResult, Pipeline
+from cloak.pipeline import PRESENT_AREA, FrameResult, Pipeline
 from cloak.plate.median import MedianPlateBuilder
 from cloak.plate.progressive import ProgressivePlateBuilder
 from cloak.power import disable_power_throttling
@@ -69,10 +71,8 @@ RECORD_FPS = 30
 PROGRESSIVE_DONE = 0.97
 PROGRESSIVE_MIN = 0.80  # enough for Space to finish early
 PLATE_PERSON_LIMIT = 0.05  # share of a stepped-out plate that may look like a person
-LIVE_HINT = "1-8: stages  C: cinematic  D: debug  V: record  S: still  R: cloth  M: mode"
-TRACKING_HINT = "Click: pick again  Y: colour assist  C: cinematic  V: record  S: still  M: mode"
-TRACKER_BACKEND = "edgetam"
-TRACKER_DEVICE = "cuda"
+LIVE_HINT = "1-8: stages  C: cinema  D: debug  V: record  O: raw  S: still  R: cloth  M: mode"
+TRACKING_HINT = "Click: re-pick  Y: colour assist  C: cinema  V: record  O: raw  S: still  M: mode"
 UNUSED_WHEN_TRACKING = ("cleanup", "guard")
 STAGE_KEYS = {
     ord("1"): "cleanup",
@@ -125,6 +125,7 @@ class AppContext:
     progressive: ProgressivePlateBuilder | None = None  # only while capturing, it is large
     debug: bool = False  # LIVE shows the layer grid instead of the output
     recorder: ClipRecorder | None = None
+    raw: RawSessionWriter | None = None  # unprocessed frames, for `cloak render`
     camera_lost: bool = False
     started: float = field(default_factory=time.perf_counter)
     countdown_started: float = 0.0
@@ -222,7 +223,9 @@ def _run_loop(
                 state = STATE_HANDLERS[state](ctx, pending_key)
                 pending_key = NO_KEY
                 with timer.stage("display"):
-                    if ctx.recorder is not None:
+                    if ctx.raw is not None:
+                        draw_recording(ctx.view, ctx.raw.elapsed_s, "REC RAW")
+                    elif ctx.recorder is not None:
                         draw_recording(ctx.view, ctx.recorder.elapsed_s)
                     if show_hud:
                         draw_hud(ctx.view, timer, status, ctx.stats)
@@ -246,6 +249,7 @@ def _run_loop(
     finally:
         if ctx is not None:
             _stop_recording(ctx)
+            _stop_raw_session(ctx)
             if ctx.tracker is not None:
                 ctx.tracker.reset()
 
@@ -423,6 +427,13 @@ def _live(ctx: AppContext, key: int) -> AppState:
             _stop_recording(ctx)
     if ctx.recorder is not None:
         ctx.recorder.push(clean)
+    if key in (ord("o"), ord("O")):
+        if ctx.raw is None:
+            _start_raw_session(ctx)
+        else:
+            _stop_raw_session(ctx)
+    if ctx.raw is not None:
+        _push_raw_frame(ctx, ctx.raw, result)
     lost = result.stats["camera_lost"] > 0
     if lost and not ctx.camera_lost:
         ctx.show_toast(CAMERA_MOVED_MESSAGE)
@@ -446,7 +457,9 @@ def _leave_live(ctx: AppContext, enter: Callable[[AppContext], AppState]) -> App
         ctx.tracker.reset()
         ctx.tracking = False
     state = enter(ctx)
-    _stop_recording(ctx)  # after the transition, which clears the toast
+    # After the transition, which clears the toast.
+    _stop_recording(ctx)
+    _stop_raw_session(ctx)
     return state
 
 
@@ -546,6 +559,60 @@ def _stop_recording(ctx: AppContext) -> None:
     ctx.show_toast(f"Saved {path}")
 
 
+def _start_raw_session(ctx: AppContext) -> None:
+    raw = RawSessionWriter()
+    directory = RECORDINGS_DIR / f"session-{datetime.now():%Y%m%d-%H%M%S}"
+    meta = {
+        "mode": "anycloth" if ctx.tracking else "classic",
+        "chroma_model": None if ctx.model is None else model_to_json(ctx.model),
+        "camera": asdict(ctx.status),
+    }
+    try:
+        raw.start(directory, ctx.pipeline.plate_snapshot(), meta)
+    except (OSError, RecordingError) as error:
+        log.warning("could not start the raw session: %s", error)
+        ctx.show_toast("Could not start recording")
+        return
+    log.info("recording raw session %s", directory)
+    ctx.raw = raw
+
+
+def _push_raw_frame(ctx: AppContext, raw: RawSessionWriter, result: FrameResult) -> None:
+    # The click that started the tracking is stale by now: the cloak has moved since. The
+    # prompt is a point on it in the first recorded frame where it can be seen.
+    if raw.needs_prompt and not ctx.cloak_lost:
+        point = _point_on_cloak(result.layers["alpha"])
+        if point is not None:
+            raw.set_prompt(point)
+    raw.push(ctx.frame.image)
+
+
+def _stop_raw_session(ctx: AppContext) -> None:
+    if ctx.raw is None:
+        return
+    raw, ctx.raw = ctx.raw, None
+    try:
+        directory = raw.stop()
+    except (OSError, RecordingError) as error:
+        log.warning("%s", error)
+        ctx.show_toast("Recording failed")
+        return
+    log.info("saved %s, %d frames dropped", directory, raw.dropped)
+    log.info("render it with: uv run cloak render %s", directory)
+    ctx.show_toast(f"Saved {directory}")
+
+
+def _point_on_cloak(alpha_proc: NDArray[np.float32]) -> tuple[int, int] | None:
+    """The capture-size pixel deepest inside the mask, or None when there is hardly a mask."""
+    inside = (alpha_proc > 0.5).astype(np.uint8)
+    if np.count_nonzero(inside) < PRESENT_AREA * inside.size:
+        return None
+    depth = cv2.distanceTransform(inside, cv2.DIST_L2, 3)
+    _, _, _, (x, y) = cv2.minMaxLoc(depth)
+    scale = CAP_SIZE[0] // PROC_SIZE[0]
+    return int(x) * scale, int(y) * scale
+
+
 def _debug_view(result: FrameResult) -> NDArray[np.uint8]:
     layers = {**result.layers, "output": result.output_bgr}
     mirrored = {name: np.asarray(cv2.flip(layer, 1)) for name, layer in layers.items()}
@@ -634,7 +701,7 @@ def _apply_mask_source(ctx: AppContext) -> None:
     source = HsvMaskSource(ctx.preset) if ctx.baseline else ChromaMaskSource(ctx.model)
     ctx.pipeline.set_mask_source(source)
     # The baseline has no fitted hue, so it runs without despill.
-    ctx.pipeline.set_despill_direction(None if ctx.baseline else _hue_direction(ctx.model))
+    ctx.pipeline.set_despill_direction(None if ctx.baseline else hue_direction(ctx.model))
 
 
 def _apply_tracker_source(ctx: AppContext) -> None:
@@ -647,14 +714,7 @@ def _apply_tracker_source(ctx: AppContext) -> None:
         source = HybridMaskSource(source, ChromaMaskSource(ctx.model))
     ctx.pipeline.set_mask_source(source, object_level=True)
     # Despill needs to know the cloth's colour, which only a calibration can tell.
-    ctx.pipeline.set_despill_direction(None if ctx.model is None else _hue_direction(ctx.model))
-
-
-def _hue_direction(model: ChromaModel) -> NDArray[np.float64] | None:
-    """Unit a*b* vector toward the cloth's dominant colour; None for a colourless cloth."""
-    mean: NDArray[np.float64] = model.means[int(np.argmax(model.weights))]
-    chroma = float(np.hypot(mean[0], mean[1]))
-    return mean / chroma if chroma >= MIN_CHROMA else None
+    ctx.pipeline.set_despill_direction(None if ctx.model is None else hue_direction(ctx.model))
 
 
 def _on_display(rect: Rect) -> Rect:

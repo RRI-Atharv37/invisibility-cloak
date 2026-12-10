@@ -9,7 +9,7 @@ from numpy.typing import NDArray
 from cloak.camera import Frame
 from cloak.composite.blend import composite, despill
 from cloak.composite.cinematic import Cinematic
-from cloak.imaging import CAP_SIZE, PROC_SIZE, downscale, to_gray_f32, to_lab, upscale
+from cloak.imaging import CAP_SIZE, PROC_SIZE, downscale, to_gray_f32, to_lab, to_u8, upscale
 from cloak.mask.cleanup import clean_mask
 from cloak.mask.refine import refine_alpha
 from cloak.mask.temporal import TemporalFilter
@@ -17,13 +17,7 @@ from cloak.masksource import FrameContext, MaskSource
 from cloak.person.segmenter import PersonSegmenter
 from cloak.plate.align import ALIGN_EVERY_N_FRAMES, PlateAligner, warp_plate
 from cloak.plate.model import Plate, update_plate
-from cloak.plate.photometric import (
-    FIT_SIZE,
-    FULL_WEIGHT,
-    IDENTITY,
-    apply_color_transform,
-    fit_color_transform,
-)
+from cloak.plate.photometric import IDENTITY, apply_color_transform, fit_to_visible
 from cloak.timing import StageTimer
 
 log = logging.getLogger(__name__)
@@ -104,7 +98,12 @@ class Pipeline:
     @property
     def plate_proc(self) -> NDArray[np.uint8]:
         assert self._plate_proc is not None
-        return _to_u8(self._plate_proc)
+        return to_u8(self._plate_proc)
+
+    def plate_snapshot(self) -> Plate:
+        """A copy of the plate as it is now; the live one keeps changing in place."""
+        assert self._plate is not None
+        return Plate(self._plate.image.copy(), self._plate.observed.copy())
 
     def set_person_segmenter(self, segmenter: PersonSegmenter | None) -> None:
         self._segmenter = segmenter
@@ -218,11 +217,11 @@ class Pipeline:
                     blended, plate_cap, faded, self._unknown_mask(), frame.t
                 )
         with self._timer.stage("output"):
-            output = _to_u8(blended)
+            output = to_u8(blended)
         layers: dict[str, NDArray[Any]] = {
             "frame": ctx.proc_bgr,
             "plate": self.plate_proc,
-            "plate_matched": _to_u8(plate_proc),
+            "plate_matched": to_u8(plate_proc),
             "prob": prob,
             "clean": (mask * 255).astype(np.uint8),
             "alpha": alpha,
@@ -262,20 +261,12 @@ class Pipeline:
         """Soft mask of the capture-size pixels the plate has never observed."""
         assert self._plate is not None
         if self._unknown is None:
-            unseen: NDArray[np.bool_] = self._plate.observed == 0
-            mask: NDArray[np.float32] = unseen.astype(np.float32)
-            if unseen.any():
-                blurred = cv2.GaussianBlur(mask, (0, 0), UNKNOWN_BLUR_SIGMA_PX)
-                mask = np.asarray(blurred, dtype=np.float32)
-            self._unknown = mask
+            self._unknown = unknown_mask(self._plate.observed)
         return self._unknown
 
     def _align_plate(self, ctx: FrameContext, alpha_proc: NDArray[np.float32]) -> None:
         assert self._plate is not None
-        background = alpha_proc < NO_CLOAK_ALPHA
-        if ctx.person is not None:
-            background &= ctx.person < NO_PERSON_PROB
-        background &= downscale(self._plate.observed, PROC_SIZE) > 0
+        background = visible_background(alpha_proc, ctx.person, self._plate.observed)
         result = self._aligner.check(
             np.asarray(cv2.cvtColor(self.plate_proc, cv2.COLOR_BGR2GRAY), dtype=np.uint8),
             np.asarray(cv2.cvtColor(ctx.proc_bgr, cv2.COLOR_BGR2GRAY), dtype=np.uint8),
@@ -290,18 +281,11 @@ class Pipeline:
         """Update the plate-to-frame colour transform; returns how many pixels it could use."""
         assert self._plate is not None
         assert self._plate_proc is not None
-        visible = alpha_proc < NO_CLOAK_ALPHA
-        if ctx.person is not None:
-            visible &= ctx.person < NO_PERSON_PROB
-        visible &= downscale(self._plate.observed, PROC_SIZE) > 0
-        weight = downscale(visible.astype(np.float32), FIT_SIZE)
-        self._transform = fit_color_transform(
-            downscale(self._plate_proc, FIT_SIZE),
-            downscale(ctx.proc_bgr, FIT_SIZE).astype(np.float32),
-            weight,
-            self._transform,
+        visible = visible_background(alpha_proc, ctx.person, self._plate.observed)
+        self._transform, samples = fit_to_visible(
+            self._plate_proc, ctx.proc_bgr, visible, self._transform
         )
-        return int(np.count_nonzero(weight > FULL_WEIGHT))
+        return samples
 
     def _update_plate(self, ctx: FrameContext, alpha_cap: NDArray[np.float32]) -> None:
         assert self._plate is not None
@@ -319,6 +303,24 @@ class Pipeline:
         self._replace_plate(self._plate)
 
 
-def _to_u8(img: NDArray[np.float32]) -> NDArray[np.uint8]:
-    # Saturating conversion in OpenCV, about ten times faster than clip + astype.
-    return np.asarray(cv2.convertScaleAbs(img), dtype=np.uint8)
+def visible_background(
+    alpha_proc: NDArray[np.float32],
+    person: NDArray[np.float32] | None,
+    plate_observed_cap: NDArray[np.uint8],
+) -> NDArray[np.bool_]:
+    """Processing-size pixels where the frame shows background that the plate has seen."""
+    visible = alpha_proc < NO_CLOAK_ALPHA
+    if person is not None:
+        visible &= person < NO_PERSON_PROB
+    visible &= downscale(plate_observed_cap, PROC_SIZE) > 0
+    return visible
+
+
+def unknown_mask(plate_observed_cap: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """Soft mask of the capture-size pixels the plate has never observed."""
+    unseen: NDArray[np.bool_] = plate_observed_cap == 0
+    mask: NDArray[np.float32] = unseen.astype(np.float32)
+    if unseen.any():
+        blurred = cv2.GaussianBlur(mask, (0, 0), UNKNOWN_BLUR_SIGMA_PX)
+        mask = np.asarray(blurred, dtype=np.float32)
+    return mask

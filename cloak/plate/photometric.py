@@ -7,6 +7,8 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from cloak.imaging import downscale
+
 
 @dataclass(frozen=True, slots=True)
 class ColorTransform:
@@ -57,6 +59,26 @@ def fit_color_transform(
         (prev.gain + new * (gain - prev.gain)).astype(np.float32),
         (prev.offset + new * (offset - prev.offset)).astype(np.float32),
     )
+
+
+def fit_to_visible(
+    plate_proc: NDArray[np.float32],
+    frame_proc: NDArray[np.uint8],
+    visible_proc: NDArray[np.bool_],
+    prev: ColorTransform,
+) -> tuple[ColorTransform, int]:
+    """fit_color_transform on processing-size images, using the pixels marked visible.
+
+    Also returns how many downscaled pixels the fit could use.
+    """
+    weight = downscale(visible_proc.astype(np.float32), FIT_SIZE)
+    transform = fit_color_transform(
+        downscale(plate_proc, FIT_SIZE),
+        downscale(frame_proc, FIT_SIZE).astype(np.float32),
+        weight,
+        prev,
+    )
+    return transform, int(np.count_nonzero(weight > FULL_WEIGHT))
 
 
 def _fit_line(x: NDArray[np.float32], y: NDArray[np.float32]) -> tuple[float, float]:

@@ -9,7 +9,7 @@ from huggingface_hub import hf_hub_download  # pyright: ignore[reportUnknownVari
 
 CACHE_DIR = Path.home() / ".cache" / "invisibility-cloak" / "models"
 
-ModelName = Literal["selfie_landscape", "edgetam", "edgetam_config"]
+ModelName = Literal["selfie_landscape", "lama", "edgetam", "edgetam_config"]
 # name: (repository, file, commit). Pinned so a changed upload cannot change behaviour.
 HUB_MODELS: dict[ModelName, tuple[str, str, str]] = {
     "selfie_landscape": (
@@ -17,6 +17,7 @@ HUB_MODELS: dict[ModelName, tuple[str, str, str]] = {
         "selfie_segmenter_landscape.tflite",
         "f04c07a5598479d0b03c796c0806329e9fab4082",
     ),
+    "lama": ("Carve/LaMa-ONNX", "lama_fp32.onnx", "c3c0c9e468934d62e79c329e35d82dd09ff8c444"),
 }
 # The same commit as the edgetam package in pyproject.toml.
 EDGETAM_FILES = (

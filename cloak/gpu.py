@@ -4,6 +4,8 @@ import functools
 import importlib.util
 from dataclasses import dataclass
 
+TRACKER_BACKEND = "edgetam"
+TRACKER_DEVICE = "cuda"
 MIN_VRAM_GB = 4.0
 NOT_INSTALLED = "GPU extras not installed (uv sync --extra gpu)"
 

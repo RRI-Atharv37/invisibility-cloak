@@ -4,6 +4,7 @@ and shadows keep their class."""
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -127,26 +128,30 @@ def cloak_probability(
     return probability
 
 
-def save_model(model: ChromaModel, path: Path) -> None:
+def hue_direction(model: ChromaModel) -> NDArray[np.float64] | None:
+    """Unit a*b* vector toward the cloth's dominant colour; None for a colourless cloth."""
+    mean: NDArray[np.float64] = model.means[int(np.argmax(model.weights))]
+    chroma = float(np.hypot(mean[0], mean[1]))
+    return mean / chroma if chroma >= MIN_CHROMA else None
+
+
+def model_to_json(model: ChromaModel) -> dict[str, Any]:
     components = [
         {"weight": float(weight), "mean": mean.tolist(), "cov": cov.tolist()}
         for weight, mean, cov in zip(model.weights, model.means, model.covs, strict=True)
     ]
-    document = {
+    return {
         "version": MODEL_VERSION,
         "space": MODEL_SPACE,
         "k_scale": model.k_scale,
         "components": components,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document), encoding="utf-8")
 
 
-def load_model(path: Path) -> ChromaModel:
-    """Read a saved model. Raises ValueError or KeyError if the file is not one."""
-    document = json.loads(path.read_text(encoding="utf-8"))
+def model_from_json(document: dict[str, Any]) -> ChromaModel:
+    """Raises ValueError or KeyError if the document is not a colour model."""
     if document["version"] != MODEL_VERSION or document["space"] != MODEL_SPACE:
-        raise ValueError(f"unsupported colour model format in {path}")
+        raise ValueError("unsupported colour model format")
     components = document["components"]
     return ChromaModel(
         np.array([c["weight"] for c in components], dtype=np.float64),
@@ -154,6 +159,16 @@ def load_model(path: Path) -> ChromaModel:
         np.array([c["cov"] for c in components], dtype=np.float64),
         float(document["k_scale"]),
     )
+
+
+def save_model(model: ChromaModel, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(model_to_json(model)), encoding="utf-8")
+
+
+def load_model(path: Path) -> ChromaModel:
+    """Read a saved model. Raises ValueError or KeyError if the file is not one."""
+    return model_from_json(json.loads(path.read_text(encoding="utf-8")))
 
 
 class ChromaMaskSource:
