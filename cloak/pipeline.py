@@ -45,6 +45,7 @@ class PipelineConfig:
     plate_update: bool = True
     align: bool = True
     cinematic: bool = False
+    fade: bool = True  # off when the mask itself is being measured
 
 
 class PresenceFade:
@@ -206,7 +207,8 @@ class Pipeline:
             else:
                 self._transform = IDENTITY
         with self._timer.stage("composite"):
-            faded = alpha_cap * np.float32(self._fade.update(alpha))
+            presence = self._fade.update(alpha) if cfg.fade else 1.0
+            faded = alpha_cap * np.float32(presence)
             blended = composite(frame.image, plate_cap, faded)
         with self._timer.stage("despill"):
             if cfg.despill and self._despill_dir is not None:

@@ -150,6 +150,20 @@ def render_session(directory: Path, opts: RenderOptions) -> Path:
     return output
 
 
+def matte_session(session: RawSession) -> Generator[NDArray[np.float32]]:
+    """Each frame's final alpha at capture size, exactly as render_session composites it."""
+    with (
+        _person_map() as person_map,
+        tempfile.TemporaryDirectory(prefix="matte-") as temporary,
+    ):
+        work = _Workspace(Path(temporary))
+        count = _extract_frames(session, work)
+        _compute_masks(session, work, count, person_map)
+        _smooth_and_refine(work, count)
+        for index in range(count):
+            yield _read_alpha(work.mask("alpha", index))
+
+
 @contextlib.contextmanager
 def _person_map() -> Generator[PersonMap]:
     try:
