@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
@@ -9,6 +11,7 @@ from cloak.timing import StageTimer
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 WHITE = (255, 255, 255)
+GREY = (140, 140, 140)
 PANEL_ALPHA = 0.55
 MARGIN_PX = 12
 PADDING_PX = 10
@@ -48,6 +51,8 @@ def draw_hud(
             "gain  " + " ".join(f"{stats[f'gain_{c}']:.2f}" for c in "bgr"),
             "offset  " + " ".join(f"{stats[f'offset_{c}']:.1f}" for c in "bgr"),
         ]
+    if "gpu_mb" in stats:
+        lines.append(f"GPU memory  {stats['gpu_mb']:.1f} MB")
     _draw_panel(img, lines, HUD_SCALE, MARGIN_PX, MARGIN_PX)
 
 
@@ -71,6 +76,19 @@ def draw_prompt(img: NDArray[np.uint8], lines: list[str]) -> None:
     width, height = _panel_size(lines, PROMPT_SCALE)
     x = (img.shape[1] - width) // 2
     _draw_panel(img, lines, PROMPT_SCALE, x, img.shape[0] - height - MARGIN_PX, centred=True)
+
+
+def draw_mode_select(img: NDArray[np.uint8], gpu_unavailable_reason: str) -> None:
+    """The two modes, with the GPU one greyed out and explained when there is a reason."""
+    tracking = "2: Any cloth (GPU)"
+    if gpu_unavailable_reason:
+        tracking += f" - {gpu_unavailable_reason}"
+    lines = ["1: Classic (colour)", tracking]
+    colours = [WHITE, GREY if gpu_unavailable_reason else WHITE]
+    width, height = _panel_size(lines, PROMPT_SCALE)
+    x = (img.shape[1] - width) // 2
+    y = img.shape[0] - height - MARGIN_PX
+    _draw_panel(img, lines, PROMPT_SCALE, x, y, centred=True, colours=colours)
 
 
 def draw_toast(img: NDArray[np.uint8], text: str, age_s: float) -> None:
@@ -162,7 +180,13 @@ def _panel_size(lines: list[str], scale: float) -> tuple[int, int]:
 
 
 def _draw_panel(
-    img: NDArray[np.uint8], lines: list[str], scale: float, x: int, y: int, centred: bool = False
+    img: NDArray[np.uint8],
+    lines: list[str],
+    scale: float,
+    x: int,
+    y: int,
+    centred: bool = False,
+    colours: Sequence[tuple[int, int, int]] | None = None,
 ) -> None:
     width, height = _panel_size(lines, scale)
     x, y = max(x, 0), max(y, 0)
@@ -173,4 +197,5 @@ def _draw_panel(
     for i, line in enumerate(lines):
         indent = (width - _text_width(line, scale)) // 2 if centred else PADDING_PX
         origin = (x + indent, y + PADDING_PX + (i + 1) * line_height - 6)
-        cv2.putText(img, _ascii(line), origin, FONT, scale, WHITE, 1, cv2.LINE_AA)
+        colour = WHITE if colours is None else colours[i]
+        cv2.putText(img, _ascii(line), origin, FONT, scale, colour, 1, cv2.LINE_AA)

@@ -14,8 +14,52 @@ dependencies = [
     "opencv-contrib-python==5.1.0.95",
 ]
 
+[project.optional-dependencies]
+# The any-cloth mode. The RTX 50 series needs CUDA >= 12.8, which PyPI's Windows wheels lack.
+gpu = [
+    "torch==2.15.0+cu132",
+    "torchvision==0.29.1+cu132",
+    "edgetam",
+    # EdgeTAM's image encoder is a timm model, which setup.py does not list.
+    "timm==1.0.32",
+    "hydra-core==1.3.8",
+    "iopath==0.1.10",
+]
+
 [project.scripts]
 cloak = "cloak.__main__:main"
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+edgetam = { git = "https://github.com/facebookresearch/EdgeTAM", rev = "7711e012a30a2402c4eaab637bdb00a521302c91" }
+
+# EdgeTAM's setup.py imports torch, and would compile a CUDA extension (only used to fill small
+# holes in masks) that needs a matching nvcc.
+[tool.uv.extra-build-dependencies]
+edgetam = [{ requirement = "torch", match-runtime = true }]
+
+[tool.uv.extra-build-variables]
+edgetam = { SAM2_BUILD_CUDA = "0" }
+
+# Copied from setup.py: matching the build's torch to ours requires metadata known without building.
+[[tool.uv.dependency-metadata]]
+name = "edgetam"
+version = "1.0"
+requires-dist = [
+    "torch>=2.3.1",
+    "torchvision>=0.18.1",
+    "numpy>=1.24.4",
+    "tqdm>=4.66.1",
+    "hydra-core>=1.3.2",
+    "iopath>=0.1.10",
+    "pillow>=9.4.0",
+]
 
 [dependency-groups]
 dev = [

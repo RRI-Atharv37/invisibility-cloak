@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -23,11 +24,14 @@ from cloak.color.chroma_model import (
     save_model,
 )
 from cloak.color.hsv_baseline import HSV_PRESETS, HsvMaskSource
+from cloak.gpu import gpu_memory_mb, probe_gpu
 from cloak.imaging import CAP_SIZE, PROC_SIZE
+from cloak.masksource import MaskSource
 from cloak.person.segmenter import PersonModelError, PersonSegmenter
 from cloak.pipeline import FrameResult, Pipeline
 from cloak.plate.median import MedianPlateBuilder
 from cloak.plate.progressive import ProgressivePlateBuilder
+from cloak.power import disable_power_throttling
 from cloak.record import ClipRecorder, RecordingError, save_still
 from cloak.timing import StageTimer
 from cloak.ui.debug_grid import compose_debug_grid
@@ -37,11 +41,16 @@ from cloak.ui.overlay import (
     draw_box,
     draw_countdown,
     draw_hud,
+    draw_mode_select,
     draw_progress,
     draw_prompt,
     draw_recording,
     draw_toast,
 )
+
+# At run time the tracker is imported only when picked: it needs torch, from the gpu extra.
+if TYPE_CHECKING:
+    from cloak.tracker.streaming import StreamingTracker
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +69,11 @@ RECORD_FPS = 30
 PROGRESSIVE_DONE = 0.97
 PROGRESSIVE_MIN = 0.80  # enough for Space to finish early
 PLATE_PERSON_LIMIT = 0.05  # share of a stepped-out plate that may look like a person
-LIVE_HINT = "1-8: stages  C: cinematic  D: debug  V: record  S: still  R: cloth  P: background"
+LIVE_HINT = "1-8: stages  C: cinematic  D: debug  V: record  S: still  R: cloth  M: mode"
+TRACKING_HINT = "Click: pick again  Y: colour assist  C: cinematic  V: record  S: still  M: mode"
+TRACKER_BACKEND = "edgetam"
+TRACKER_DEVICE = "cuda"
+UNUSED_WHEN_TRACKING = ("cleanup", "guard")
 STAGE_KEYS = {
     ord("1"): "cleanup",
     ord("2"): "temporal",
@@ -81,6 +94,11 @@ WAITING_PROMPT = ["Waiting for the camera. Is another app using it?", "Q: quit"]
 CHOICE_PROMPT = ["1: step out (recommended)   2: stay in frame and move around"]
 PROGRESSIVE_PROMPT = "Move slowly around the room. Space to finish early (needs 80%)"
 CAMERA_MOVED_MESSAGE = "Camera moved — press P to recapture the background"
+LOADING_PROMPT = ["Loading model..."]
+LOAD_FAILED_MESSAGE = "Could not load the model - see the console"
+CLICK_PROMPT = ["Click the cloak", "M: change mode"]
+CLOAK_LOST_MESSAGE = "Cloak lost — click it again"
+NEEDS_CALIBRATION_MESSAGE = "Colour assist needs a calibrated cloth: M, then 1"
 
 
 class AppState(enum.Enum):
@@ -88,8 +106,10 @@ class AppState(enum.Enum):
     PLATE_CHOICE = enum.auto()
     PLATE_STEP_OUT = enum.auto()
     PLATE_PROGRESSIVE = enum.auto()
+    MODE_SELECT = enum.auto()
     ADVISOR = enum.auto()
     CALIBRATING = enum.auto()
+    AWAIT_CLICK = enum.auto()
     LIVE = enum.auto()
 
 
@@ -110,8 +130,14 @@ class AppContext:
     countdown_started: float = 0.0
     advice: list[ColorAdvice] = field(default_factory=list[ColorAdvice])
     calibration: CalibrationSession = field(default_factory=CalibrationSession)
-    model: ChromaModel | None = None  # set before LIVE is entered
+    model: ChromaModel | None = None  # set once a cloth is calibrated or loaded
     baseline: bool = False  # LIVE shows the HSV v0 mask instead of the calibrated one
+    tracker: "StreamingTracker | None" = None  # loaded the first time it is picked
+    tracking: bool = False  # LIVE follows a clicked cloth instead of matching a colour
+    hybrid: bool = False  # while tracking, the colour model trims the mask
+    cloak_lost: bool = False
+    click: tuple[int, int] | None = None  # left click since the last frame, in view pixels
+    verbose: bool = False
     stats: dict[str, float] = field(default_factory=dict[str, float])  # of the last LIVE frame
     toast: str = ""
     toast_started: float = 0.0
@@ -122,11 +148,12 @@ class AppContext:
 
 
 def run_live(args: argparse.Namespace) -> int:
+    disable_power_throttling()
     camera = Camera()
     try:
         status = camera.open(args.camera)
         log.debug("camera status: %s", status)
-        _run_window(camera, status)
+        _run_window(camera, status, args.verbose)
     except CameraOpenError as error:
         log.error("%s", error)
         return 2
@@ -136,7 +163,7 @@ def run_live(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_window(camera: Camera, status: CameraStatus) -> None:
+def _run_window(camera: Camera, status: CameraStatus, verbose: bool) -> None:
     width, height = CAP_SIZE
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, width, height)
@@ -150,7 +177,7 @@ def _run_window(camera: Camera, status: CameraStatus) -> None:
     segmenter = _load_person_segmenter()
     pipeline.set_person_segmenter(segmenter)
     try:
-        _run_loop(camera, status, timer, pipeline)
+        _run_loop(camera, status, timer, pipeline, verbose)
     finally:
         if segmenter is not None:
             segmenter.close()
@@ -164,11 +191,20 @@ def _load_person_segmenter() -> PersonSegmenter | None:
         return None
 
 
-def _run_loop(camera: Camera, status: CameraStatus, timer: StageTimer, pipeline: Pipeline) -> None:
+def _run_loop(
+    camera: Camera, status: CameraStatus, timer: StageTimer, pipeline: Pipeline, verbose: bool
+) -> None:
     ctx: AppContext | None = None
     state = AppState.CAMERA_SETUP
     show_hud = True
     pending_key = NO_KEY
+    clicks: list[tuple[int, int]] = []
+
+    def on_mouse(event: int, x: int, y: int, flags: int, param: object) -> None:
+        if event == cv2.EVENT_LBUTTONDOWN:
+            clicks.append((x, y))
+
+    cv2.setMouseCallback(WINDOW, on_mouse)
 
     try:
         while True:
@@ -176,11 +212,13 @@ def _run_loop(camera: Camera, status: CameraStatus, timer: StageTimer, pipeline:
                 frame = camera.read_latest()
             if frame is not None:
                 if ctx is None:
-                    ctx = AppContext(status, timer, pipeline, frame, frame.image)
+                    ctx = AppContext(status, timer, pipeline, frame, frame.image, verbose=verbose)
                     if not pipeline.has_person_segmenter:
                         ctx.show_toast(NO_GUARD_MESSAGE)
                 ctx.frame = frame
                 ctx.stats = {}
+                ctx.click = clicks[-1] if clicks else None
+                clicks.clear()
                 state = STATE_HANDLERS[state](ctx, pending_key)
                 pending_key = NO_KEY
                 with timer.stage("display"):
@@ -208,6 +246,8 @@ def _run_loop(camera: Camera, status: CameraStatus, timer: StageTimer, pipeline:
     finally:
         if ctx is not None:
             _stop_recording(ctx)
+            if ctx.tracker is not None:
+                ctx.tracker.reset()
 
 
 def _camera_setup(ctx: AppContext, key: int) -> AppState:
@@ -250,7 +290,7 @@ def _plate_progressive(ctx: AppContext, key: int) -> AppState:
     log.debug("progressive plate: coverage %.2f", coverage)
     ctx.pipeline.set_plate(ctx.progressive.build())
     ctx.progressive = None
-    return _start_advisor(ctx)
+    return _start_mode_select(ctx)
 
 
 def _plate_step_out(ctx: AppContext, key: int) -> AppState:
@@ -265,10 +305,39 @@ def _plate_step_out(ctx: AppContext, key: int) -> AppState:
     if not ctx.builder.done:
         return AppState.PLATE_STEP_OUT
     ctx.pipeline.set_plate(ctx.builder.build())
-    state = _start_advisor(ctx)
+    state = _start_mode_select(ctx)
     if ctx.pipeline.plate_person_fraction() > PLATE_PERSON_LIMIT:
         ctx.show_toast("Someone was in frame — press P to retry")
     return state
+
+
+def _mode_select(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    gpu = probe_gpu()
+    if key == ord("1"):
+        return _start_advisor(ctx)
+    if key == ord("2"):
+        if gpu.available:
+            return _start_any_cloth(ctx)
+        ctx.show_toast(gpu.reason)
+    if key in (ord("p"), ord("P")):
+        return _start_plate_choice(ctx)
+    draw_mode_select(ctx.view, gpu.reason)
+    return AppState.MODE_SELECT
+
+
+def _await_click(ctx: AppContext, key: int) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    if key in (ord("m"), ord("M")):
+        return _start_mode_select(ctx)
+    if key in (ord("p"), ord("P")):
+        return _start_plate_choice(ctx)
+    if ctx.click is not None:
+        _prompt_tracker(ctx, ctx.click)
+        ctx.show_toast(TRACKING_HINT)
+        return AppState.LIVE
+    draw_prompt(ctx.view, CLICK_PROMPT)
+    return AppState.AWAIT_CLICK
 
 
 def _advisor(ctx: AppContext, key: int) -> AppState:
@@ -277,6 +346,8 @@ def _advisor(ctx: AppContext, key: int) -> AppState:
         return _start_calibration(ctx)
     if key in (ord("p"), ord("P")):
         return _start_plate_choice(ctx)
+    if key in (ord("m"), ord("M")):
+        return _start_mode_select(ctx)
     saved = MODEL_PATH.is_file()
     if saved and key in (ord("l"), ord("L")):
         try:
@@ -326,35 +397,18 @@ def _calibrating(ctx: AppContext, key: int) -> AppState:
 
 
 def _live(ctx: AppContext, key: int) -> AppState:
-    assert ctx.model is not None
     if key in (ord("p"), ord("P")):
-        ctx.view = _mirrored(ctx.frame.image)
-        state = _start_plate_choice(ctx)
-        _stop_recording(ctx)  # after the transition, which clears the toast
-        return state
+        return _leave_live(ctx, _start_plate_choice)
+    if key in (ord("m"), ord("M")):
+        return _leave_live(ctx, _start_mode_select)
     if key in (ord("r"), ord("R")):
-        ctx.view = _mirrored(ctx.frame.image)
-        state = _start_advisor(ctx)
-        _stop_recording(ctx)
-        return state
+        return _leave_live(ctx, _start_await_click if ctx.tracking else _start_advisor)
     if key in (ord("d"), ord("D")):
         ctx.debug = not ctx.debug
-    if key in (ord("b"), ord("B")):
-        ctx.baseline = not ctx.baseline
-        _apply_mask_source(ctx)
-        ctx.show_toast("Baseline: HSV v0" if ctx.baseline else "Calibrated colour model")
-    if key in (ord("k"), ord("K")) and ctx.baseline:
-        names = list(HSV_PRESETS)
-        ctx.preset = names[(names.index(ctx.preset) + 1) % len(names)]
-        _apply_mask_source(ctx)
-        ctx.show_toast(f"Cloak colour: {ctx.preset}")
-    if key in (ord("["), ord("]")):
-        step = K_SCALE_STEP if key == ord("]") else -K_SCALE_STEP
-        low, high = K_SCALE_RANGE
-        k_scale = min(max(ctx.model.k_scale + step, low), high)
-        ctx.model = replace(ctx.model, k_scale=k_scale)
-        _apply_mask_source(ctx)
-        ctx.show_toast(f"Colour tolerance: {k_scale:.2f}")
+    if ctx.tracking:
+        _tracking_input(ctx, key)
+    else:
+        _colour_input(ctx, key)
     if key in STAGE_KEYS:
         _toggle_stage(ctx, STAGE_KEYS[key])
     result = ctx.pipeline.process(ctx.frame)
@@ -373,9 +427,60 @@ def _live(ctx: AppContext, key: int) -> AppState:
     if lost and not ctx.camera_lost:
         ctx.show_toast(CAMERA_MOVED_MESSAGE)
     ctx.camera_lost = lost
+    if ctx.tracking:
+        assert ctx.tracker is not None
+        if ctx.tracker.lost and not ctx.cloak_lost:
+            ctx.show_toast(CLOAK_LOST_MESSAGE)
+        ctx.cloak_lost = ctx.tracker.lost
+        if ctx.verbose:
+            ctx.stats["gpu_mb"] = gpu_memory_mb()
     # A copy, because the HUD is drawn onto the view while the recorder still holds `clean`.
     ctx.view = _debug_view(result) if ctx.debug else clean.copy()
     return AppState.LIVE
+
+
+def _leave_live(ctx: AppContext, enter: Callable[[AppContext], AppState]) -> AppState:
+    ctx.view = _mirrored(ctx.frame.image)
+    if ctx.tracking:
+        assert ctx.tracker is not None
+        ctx.tracker.reset()
+        ctx.tracking = False
+    state = enter(ctx)
+    _stop_recording(ctx)  # after the transition, which clears the toast
+    return state
+
+
+def _tracking_input(ctx: AppContext, key: int) -> None:
+    # The debug grid shows the frame several times over, so a click on it points nowhere.
+    if ctx.click is not None and not ctx.debug:
+        _prompt_tracker(ctx, ctx.click)
+    if key in (ord("y"), ord("Y")):
+        if ctx.model is None:
+            ctx.show_toast(NEEDS_CALIBRATION_MESSAGE)
+            return
+        ctx.hybrid = not ctx.hybrid
+        _apply_mask_source(ctx)
+        ctx.show_toast(f"Colour assist: {'on' if ctx.hybrid else 'off'}")
+
+
+def _colour_input(ctx: AppContext, key: int) -> None:
+    assert ctx.model is not None
+    if key in (ord("b"), ord("B")):
+        ctx.baseline = not ctx.baseline
+        _apply_mask_source(ctx)
+        ctx.show_toast("Baseline: HSV v0" if ctx.baseline else "Calibrated colour model")
+    if key in (ord("k"), ord("K")) and ctx.baseline:
+        names = list(HSV_PRESETS)
+        ctx.preset = names[(names.index(ctx.preset) + 1) % len(names)]
+        _apply_mask_source(ctx)
+        ctx.show_toast(f"Cloak colour: {ctx.preset}")
+    if key in (ord("["), ord("]")):
+        step = K_SCALE_STEP if key == ord("]") else -K_SCALE_STEP
+        low, high = K_SCALE_RANGE
+        k_scale = min(max(ctx.model.k_scale + step, low), high)
+        ctx.model = replace(ctx.model, k_scale=k_scale)
+        _apply_mask_source(ctx)
+        ctx.show_toast(f"Colour tolerance: {k_scale:.2f}")
 
 
 STATE_HANDLERS: dict[AppState, Callable[[AppContext, int], AppState]] = {
@@ -383,13 +488,18 @@ STATE_HANDLERS: dict[AppState, Callable[[AppContext, int], AppState]] = {
     AppState.PLATE_CHOICE: _plate_choice,
     AppState.PLATE_STEP_OUT: _plate_step_out,
     AppState.PLATE_PROGRESSIVE: _plate_progressive,
+    AppState.MODE_SELECT: _mode_select,
     AppState.ADVISOR: _advisor,
     AppState.CALIBRATING: _calibrating,
+    AppState.AWAIT_CLICK: _await_click,
     AppState.LIVE: _live,
 }
 
 
 def _toggle_stage(ctx: AppContext, stage: str) -> None:
+    if ctx.tracking and stage in UNUSED_WHEN_TRACKING:
+        ctx.show_toast(f"{stage.capitalize()} is not used in any-cloth mode")
+        return
     if stage == "guard" and not ctx.pipeline.has_person_segmenter:
         ctx.show_toast(NO_GUARD_MESSAGE)
         return
@@ -454,6 +564,47 @@ def _start_plate_capture(ctx: AppContext) -> AppState:
     return AppState.PLATE_STEP_OUT
 
 
+def _start_mode_select(ctx: AppContext) -> AppState:
+    ctx.toast = ""
+    return AppState.MODE_SELECT
+
+
+def _start_any_cloth(ctx: AppContext) -> AppState:
+    if ctx.tracker is None:
+        # Loading blocks for several seconds, longer on the first run, which downloads the model.
+        draw_prompt(ctx.view, LOADING_PROMPT)
+        cv2.imshow(WINDOW, ctx.view)
+        cv2.waitKey(1)
+        try:
+            ctx.tracker = _load_tracker()
+        except (ImportError, OSError, RuntimeError) as error:
+            log.warning("could not load the tracker: %s", error)
+            ctx.show_toast(LOAD_FAILED_MESSAGE)
+            return AppState.MODE_SELECT
+    return _start_await_click(ctx)
+
+
+def _load_tracker() -> "StreamingTracker":
+    from cloak.tracker.backends import load_backend
+    from cloak.tracker.streaming import StreamingTracker
+
+    return StreamingTracker(load_backend(TRACKER_BACKEND, TRACKER_DEVICE), TRACKER_DEVICE)
+
+
+def _start_await_click(ctx: AppContext) -> AppState:
+    ctx.toast = ""
+    return AppState.AWAIT_CLICK
+
+
+def _prompt_tracker(ctx: AppContext, click: tuple[int, int]) -> None:
+    assert ctx.tracker is not None
+    ctx.tracker.prompt(ctx.frame.image, _on_capture(click, ctx.view.shape, ctx.frame.image.shape))
+    ctx.tracking = True
+    ctx.cloak_lost = False
+    ctx.pipeline.reset()
+    _apply_mask_source(ctx)
+
+
 def _start_advisor(ctx: AppContext) -> AppState:
     ctx.advice = rank_cloth_colors(ctx.pipeline.plate_proc, ctx.pipeline.plate_person_free())
     log.debug("advisor: %s", ", ".join(f"{a.name} {a.score:.0%}" for a in ctx.advice))
@@ -476,11 +627,27 @@ def _start_live(ctx: AppContext, model: ChromaModel) -> AppState:
 
 
 def _apply_mask_source(ctx: AppContext) -> None:
+    if ctx.tracking:
+        _apply_tracker_source(ctx)
+        return
     assert ctx.model is not None
     source = HsvMaskSource(ctx.preset) if ctx.baseline else ChromaMaskSource(ctx.model)
     ctx.pipeline.set_mask_source(source)
     # The baseline has no fitted hue, so it runs without despill.
     ctx.pipeline.set_despill_direction(None if ctx.baseline else _hue_direction(ctx.model))
+
+
+def _apply_tracker_source(ctx: AppContext) -> None:
+    from cloak.tracker.streaming import HybridMaskSource, TrackerMaskSource
+
+    assert ctx.tracker is not None
+    source: MaskSource = TrackerMaskSource(ctx.tracker)
+    if ctx.hybrid:
+        assert ctx.model is not None
+        source = HybridMaskSource(source, ChromaMaskSource(ctx.model))
+    ctx.pipeline.set_mask_source(source, object_level=True)
+    # Despill needs to know the cloth's colour, which only a calibration can tell.
+    ctx.pipeline.set_despill_direction(None if ctx.model is None else _hue_direction(ctx.model))
 
 
 def _hue_direction(model: ChromaModel) -> NDArray[np.float64] | None:
@@ -495,6 +662,17 @@ def _on_display(rect: Rect) -> Rect:
     scale = CAP_SIZE[0] // PROC_SIZE[0]
     mirrored_x = PROC_SIZE[0] - rect.x - rect.w
     return Rect(mirrored_x * scale, rect.y * scale, rect.w * scale, rect.h * scale)
+
+
+def _on_capture(
+    click: tuple[int, int], view_shape: tuple[int, ...], frame_shape: tuple[int, ...]
+) -> tuple[int, int]:
+    """Map a click on the mirrored preview to unmirrored camera pixels."""
+    view_h, view_w = view_shape[:2]
+    height, width = frame_shape[:2]
+    x = width - 1 - click[0] * width // view_w
+    y = click[1] * height // view_h
+    return min(max(x, 0), width - 1), min(max(y, 0), height - 1)
 
 
 def _mirrored(image: NDArray[np.uint8]) -> NDArray[np.uint8]:

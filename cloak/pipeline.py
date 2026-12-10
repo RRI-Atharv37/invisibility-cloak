@@ -85,6 +85,7 @@ class Pipeline:
         self._plate: Plate | None = None
         self._plate_proc: NDArray[np.float32] | None = None
         self._source: MaskSource | None = None
+        self._object_level = False
         self._segmenter: PersonSegmenter | None = None
         self._segmenter_calls = 0
         self._transform = IDENTITY
@@ -122,8 +123,12 @@ class Pipeline:
         person = self.segment_person(self.plate_proc)
         return 0.0 if person is None else float(np.mean(person > PLATE_PERSON_PROB))
 
-    def set_mask_source(self, source: MaskSource) -> None:
+    def set_mask_source(self, source: MaskSource, *, object_level: bool = False) -> None:
+        """`object_level` marks a source that already outlines one object, as a tracker does,
+        so its mask skips the speckle cleanup and the person guard.
+        """
         self._source = source
+        self._object_level = object_level
 
     @property
     def config(self) -> PipelineConfig:
@@ -164,12 +169,12 @@ class Pipeline:
             # The plate stages need it too, so switching the guard off does not stop it.
             if cfg.guard or cfg.photometric or cfg.plate_update or cfg.align:
                 ctx = replace(ctx, person=self.segment_person(frame.image))
-        with self._timer.stage("mask"):
+        with self._timer.stage("track" if self._object_level else "mask"):
             prob = self._source.probability(ctx)
         # Disabled stages are still timed, so the HUD shows them drop to zero.
         with self._timer.stage("cleanup"):
             mask = prob
-            if cfg.cleanup:
+            if cfg.cleanup and not self._object_level:
                 mask = clean_mask(prob, ctx.person if cfg.guard else None).astype(np.float32)
         with self._timer.stage("temporal"):
             alpha = mask
